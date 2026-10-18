@@ -158,11 +158,17 @@ ALTER TABLE dbo.RentLicensesDetails ADD RecoveryTestMarker nvarchar(40) NULL;");
         var migrator = Migrator();
         migrator.Update("AddLicenceAutomatedNumber");
         Check(migrator.GetDatabaseMigrations().Count() == 4, "fixture applies all four preceding migrations");
-        Check(Convert.ToDateTime(Sql("SELECT rentLicPay_PaymentDate FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=1")) == new DateTime(2020, 6, 20),
-            "fixture reproduces old cross-rental ID-only date recovery");
-        Check(Convert.ToDateTime(Sql("SELECT rentLicPay_PaymentDate FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=2")) == new DateTime(2025, 3, 20),
-            "fixture reproduces old wrong-month ID-only date recovery");
-        Sql(@"UPDATE dbo.RentLicensesDetails SET rentLicPay_PaymentDate='20250201' WHERE rentLicencesDetailsID IN(7,35);
+        Check(Convert.ToDateTime(Sql("SELECT rentLicPay_PaymentDate FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=1")) == new DateTime(2025, 2, 1),
+            "pending date recovery ignores cross-rental ID and uses independent rental/month receipt");
+        Check(Convert.ToDateTime(Sql("SELECT rentLicPay_PaymentDate FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=2")) == new DateTime(2025, 2, 1),
+            "pending date recovery ignores wrong-month ID and uses independent billing month");
+        Check(Convert.ToInt32(Sql("SELECT COUNT(*) FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID IN(9,10,11,12,13) AND rentLicPay_PaymentDate IS NOT NULL")) == 0,
+            "pending date recovery leaves amount and duplicate-month conflicts date-null");
+        // Retain coverage for databases that already ran the older ID-only migration.
+        // These historical states are fixture data; the current migration must not create them.
+        Sql(@"UPDATE dbo.RentLicensesDetails SET rentLicPay_PaymentDate='20200620' WHERE rentLicencesDetailsID IN(1,37);
+UPDATE dbo.RentLicensesDetails SET rentLicPay_PaymentDate='20250320' WHERE rentLicencesDetailsID=2;
+UPDATE dbo.RentLicensesDetails SET rentLicPay_PaymentDate='20250201' WHERE rentLicencesDetailsID IN(7,35);
 UPDATE dbo.RentLicensesDetails SET rentLicPay_VouNo=N'NEW-VOUCHER' WHERE rentLicencesDetailsID=14;
 UPDATE dbo.RentLicensesDetails SET legacyPaymentID=1015 WHERE rentLicencesDetailsID=15;
 UPDATE dbo.RentLicensesDetails SET legacyPaymentID=1016 WHERE rentLicencesDetailsID=503;

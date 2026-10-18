@@ -117,15 +117,14 @@ SET IDENTITY_INSERT dbo.RentLicensesPayment OFF;");
         const string unchanged = "SELECT rentLicencesDetailsID,rentLicenseID,rd_fromDate,rd_toDate,rd_mNo,rd_amount,rd_isPaid,added_Date,edited_Date,addedBy,editedBy,rentLicPay_VouNo,rentLicPay_mandoubID,payment_added_Date,payment_edited_Date,payment_addedBy,payment_editedBy,legacyPaymentID FROM dbo.RentLicensesDetails FOR XML RAW";
         string before = Convert.ToString(Sql(unchanged));
         string archive = Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesPaymentArchive_20261011 ORDER BY rentLicensePaymentID FOR XML RAW"));
-        bool hasDate = scenario != "duplicate-no-match" && scenario != "duplicate-many-matches"
-            && scenario != "duplicate-conflicting-dates" && scenario != "orphan" && scenario != "paid-without-receipt"
-            && scenario != "unpaid-with-receipt" && scenario != "partial-metadata";
+        bool hasDate = scenario == "valid" || scenario == "script-valid" || scenario == "duplicate-one-match"
+            || scenario == "script-duplicate-one-match" || scenario == "billing-cutoff" || scenario == "orphan";
         if (scenario == "valid") Sql("UPDATE dbo.RentLicensesDetails SET rentLicPay_PaymentDate='20300101'");
         var migrator = Migrator();
         migrator.Update("RestoreArchivedLicencePaymentDates");
         object date = Sql("SELECT rentLicPay_PaymentDate FROM dbo.RentLicensesDetails");
         Check(hasDate ? date.Equals(scenario == "valid" ? new DateTime(2030,1,1) : new DateTime(2025,2,1)) : date == DBNull.Value,
-            "date recovery uses only unambiguous linked archive dates and preserves existing dates: " + scenario);
+            "date recovery requires independent unique rental/month/amount evidence and preserves existing dates: " + scenario);
         Check(Convert.ToString(Sql(unchanged)) == before, "date recovery preserves every other installment field");
         Check(Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesPaymentArchive_20261011 ORDER BY rentLicensePaymentID FOR XML RAW")) == archive, "date recovery preserves archive");
         Check(!migrator.GetPendingMigrations().Any(m => m.EndsWith("_RestoreArchivedLicencePaymentDates")), "date recovery migration recorded");
@@ -134,6 +133,38 @@ SET IDENTITY_INSERT dbo.RentLicensesPayment OFF;");
         bool rejected = false;
         try { migrator.Update("MergeLicencePaymentsIntoDetails"); } catch (NotSupportedException) { rejected = true; }
         Check(rejected, "date recovery downgrade refuses to erase historical dates");
+    }
+    private static void RunDateRecovery(string scenario, string mutation)
+    {
+        Fixture();
+        if (mutation != null) Sql(mutation);
+        const string financial = "SELECT rentLicencesDetailsID,rentLicenseID,rd_fromDate,rd_toDate,rd_mNo,rd_amount,rd_isPaid,added_Date,edited_Date,addedBy,editedBy FROM dbo.RentLicensesDetails ORDER BY rentLicencesDetailsID FOR XML RAW";
+        const string metadata = "SELECT rentLicencesDetailsID,rentLicPay_VouNo,rentLicPay_mandoubID,payment_added_Date,payment_edited_Date,payment_addedBy,payment_editedBy,legacyPaymentID FROM dbo.RentLicensesDetails ORDER BY rentLicencesDetailsID FOR XML RAW";
+        string receipts = Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesPayment ORDER BY rentLicensePaymentID FOR XML RAW"));
+        var migrator = Migrator();
+        migrator.Update("MergeLicencePaymentsIntoDetails");
+        // Exercise this pending migration independently even when consolidation already supplied a date.
+        Sql("UPDATE dbo.RentLicensesDetails SET rentLicPay_PaymentDate=NULL;");
+        if (scenario == "date-edited-payment-metadata") Sql("UPDATE dbo.RentLicensesDetails SET payment_edited_Date='20300101' WHERE rentLicencesDetailsID=1;");
+        if (scenario == "date-edited-unselected-metadata") Sql("UPDATE dbo.RentLicensesDetails SET rentLicPay_VouNo=N'Manual receipt',payment_addedBy=99 WHERE rentLicencesDetailsID=1;");
+        if (scenario == "date-edited-installment") Sql("UPDATE dbo.RentLicensesDetails SET edited_Date='20300101' WHERE rentLicencesDetailsID=1;");
+        if (scenario == "date-existing-actual-date") Sql("UPDATE dbo.RentLicensesDetails SET rentLicPay_PaymentDate='20300101' WHERE rentLicencesDetailsID=1;");
+        if (scenario == "date-used-elsewhere") Sql("UPDATE dbo.RentLicensesDetails SET legacyPaymentID=42 WHERE rentLicencesDetailsID=2;");
+        if (scenario == "date-different-selected-receipt") Sql("UPDATE dbo.RentLicensesDetails SET legacyPaymentID=999 WHERE rentLicencesDetailsID=1;");
+        string beforeFinancial = Convert.ToString(Sql(financial));
+        string beforeMetadata = Convert.ToString(Sql(metadata));
+        migrator.Update("RestoreArchivedLicencePaymentDates");
+        object expected = scenario == "date-independent-stale-id" || scenario == "date-selected-valid" ? (object)new DateTime(2025,2,1)
+            : scenario == "date-existing-actual-date" ? (object)new DateTime(2030,1,1) : DBNull.Value;
+        Check(Sql("SELECT rentLicPay_PaymentDate FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=1").Equals(expected), scenario + " only proven actual date is populated");
+        Check(Convert.ToInt32(Sql("SELECT COUNT(*) FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID<>1 AND rentLicPay_PaymentDate IS NOT NULL")) == 0, scenario + " unrelated installments remain date-null");
+        Check(Convert.ToString(Sql(financial)) == beforeFinancial, scenario + " paid flags amounts periods and schedule audit remain exact");
+        Check(Convert.ToString(Sql(metadata)) == beforeMetadata, scenario + " selected and edited receipt metadata remains exact");
+        Check(Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesPaymentArchive_20261011 ORDER BY rentLicensePaymentID FOR XML RAW")) == receipts, scenario + " every original receipt field is archived exactly");
+        Check(!migrator.GetPendingMigrations().Any(m => m.EndsWith("_RestoreArchivedLicencePaymentDates")), scenario + " date migration recorded");
+        migrator.Update("RestoreArchivedLicencePaymentDates");
+        Check(Sql("SELECT rentLicPay_PaymentDate FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=1").Equals(expected), scenario + " rerun preserves outcome");
+        Console.WriteLine("PASS: migration scenario " + scenario);
     }
     private static int Main(string[] args)
     {
@@ -168,6 +199,25 @@ SET IDENTITY_INSERT dbo.RentLicensesPayment OFF;");
                 new[] { "existing-archive", "CREATE TABLE dbo.RentLicensesPaymentArchive_20261011(ID int)" },
                 new[] { "incoming-foreign-key", "CREATE TABLE dbo.TestReceiptReference(ID int REFERENCES dbo.RentLicensesPayment(rentLicensePaymentID))" }
             };
+            cases = cases.Concat(new[] {
+                new[] { "date-independent-stale-id", "UPDATE dbo.RentLicensesPayment SET rentLicencesDetailsID=999" },
+                new[] { "date-selected-valid", (string)null },
+                new[] { "date-wrong-rental", "UPDATE dbo.RentLicensesPayment SET rentLicenseID=2" },
+                new[] { "date-wrong-month", "UPDATE dbo.RentLicensesPayment SET rentLicPay_ForDate='20250215'" },
+                new[] { "date-wrong-amount", "UPDATE dbo.RentLicensesPayment SET rentLicPay_Amount=99" },
+                new[] { "date-duplicate-same-date", "INSERT dbo.RentLicensesPayment(rentLicenseID,rentLicencesDetailsID,rentLicPay_Amount,rentLicPay_ForDate,rentLicPay_PaymentDate) VALUES(1,999,100,'20250115','20250201')" },
+                new[] { "date-duplicate-other-amount", "INSERT dbo.RentLicensesPayment(rentLicenseID,rentLicencesDetailsID,rentLicPay_Amount,rentLicPay_ForDate,rentLicPay_PaymentDate) VALUES(1,999,50,'20250115','20250201')" },
+                new[] { "date-duplicate-null-actual", "INSERT dbo.RentLicensesPayment(rentLicenseID,rentLicencesDetailsID,rentLicPay_Amount,rentLicPay_ForDate) VALUES(1,999,100,'20250115')" },
+                new[] { "date-duplicate-unpaid-installment", "INSERT dbo.RentLicensesDetails(rentLicenseID,rd_fromDate,rd_toDate,rd_mNo,rd_amount,rd_isPaid) VALUES(1,'20250105','20250131',2,50,0)" },
+                new[] { "date-zero-charge", "UPDATE dbo.RentLicensesDetails SET rd_amount=0; UPDATE dbo.RentLicensesPayment SET rentLicPay_Amount=0" },
+                new[] { "date-edited-payment-metadata", (string)null },
+                new[] { "date-edited-unselected-metadata", "UPDATE dbo.RentLicensesPayment SET rentLicencesDetailsID=999" },
+                new[] { "date-edited-installment", "UPDATE dbo.RentLicensesPayment SET rentLicencesDetailsID=999" },
+                new[] { "date-existing-actual-date", (string)null },
+                new[] { "date-missing-source-date", "UPDATE dbo.RentLicensesPayment SET rentLicPay_PaymentDate=NULL" },
+                new[] { "date-used-elsewhere", "UPDATE dbo.RentLicensesPayment SET rentLicencesDetailsID=999; INSERT dbo.RentLicensesDetails(rentLicenseID,rd_fromDate,rd_toDate,rd_mNo,rd_amount,rd_isPaid) VALUES(2,'20250201','20250228',1,100,1)" },
+                new[] { "date-different-selected-receipt", (string)null }
+            }).ToArray();
             foreach (var item in args.Contains("--startup-only") ? new string[0][] : cases)
             {
                 database = "BarakatMergeTests_" + Guid.NewGuid().ToString("N");
@@ -175,7 +225,8 @@ SET IDENTITY_INSERT dbo.RentLicensesPayment OFF;");
                 Sql("CREATE DATABASE [" + database + "]");
                 try {
                     connectionString = new SqlConnectionStringBuilder(master.ConnectionString) { InitialCatalog = database }.ConnectionString;
-                    Run(item[0], item[1]);
+                    if (item[0].StartsWith("date-", StringComparison.Ordinal)) RunDateRecovery(item[0], item[1]);
+                    else Run(item[0], item[1]);
                 }
                 finally {
                     SqlConnection.ClearAllPools(); connectionString = master.ConnectionString;

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
@@ -232,8 +232,108 @@ internal static class LicenceRentalTests
         Sql(File.ReadAllText(rollback));
         Check(Convert.ToInt32(Sql("SELECT COUNT(*) FROM sys.check_constraints WHERE name='CK_LicenceInstalment_PaymentState'")) == 0, "constraint rollback is idempotent");
         Check(Convert.ToInt32(Sql("SELECT COUNT(*) FROM dbo.RentLicensesDetails WHERE rd_isPaid=1")) == 2, "constraint rollback preserves payments");
+        CalendarScheduleChecks(output);
     }
-    private static void FormChecks(string output, int receiptId, int rentalId, bool interactive = false)
+
+    private static string RentalSnapshot(int rentalId)
+    {
+        return Convert.ToString(Sql("SELECT * FROM dbo.RentLicenses WHERE rentLicenseID=" + rentalId + " FOR XML RAW"))
+            + Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesDetails WHERE rentLicenseID=" + rentalId + " ORDER BY rd_mNo,rentLicencesDetailsID FOR XML RAW"));
+    }
+
+    private static void CalendarScheduleChecks(string output)
+    {
+        DateTime contractStart = new DateTime(2025, 8, 15);
+        int rental = workflow.SaveRental(-1, 2, 1, "CALENDAR", contractStart, 3, 1, 40m, null);
+        // Model a reviewed date-only repair: contract/audit/charges remain unchanged; the paid sequence has a month gap.
+        Sql("UPDATE dbo.RentLicensesDetails SET rd_fromDate=CASE rd_mNo WHEN 1 THEN '20250901' WHEN 2 THEN '20251101' ELSE '20251201' END," +
+            "rd_toDate=CASE rd_mNo WHEN 1 THEN '20250930' WHEN 2 THEN '20251130' ELSE '20251231' END WHERE rentLicenseID=" + rental);
+        DateTime? originalContractEnd;
+        using (var db = Db()) originalContractEnd = db.RentLicenses.Single(r => r.rentLicenseID == rental).rentLicense_to;
+        var original = Details(rental);
+        int receipt = Pay(rental);
+        Check(Receipt(receipt).rd_fromDate == new DateTime(2025, 9, 1), "payment accepts normalized month without changing dates");
+        string paidBefore = Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=" + receipt + " FOR XML RAW"));
+        workflow.SaveRental(rental, 2, 1, "CALENDAR EDIT", contractStart, 3, 2, 0m, Version(rental));
+        using (var db = Db()) Check(db.RentLicenses.Single(r => r.rentLicenseID == rental).rentLicense_to == originalContractEnd,
+            "metadata edit preserves original contract end after calendar normalization");
+        Check(Details(rental).Select(d => d.rd_fromDate).SequenceEqual(original.Select(d => d.rd_fromDate)), "metadata edit preserves corrected dates and gaps");
+        FormChecks(output, 0, rental, false, true);
+        workflow.SaveRental(rental, 2, 1, "CALENDAR EXTEND", contractStart, 5, 2, 0m, Version(rental));
+        var extended = Details(rental);
+        Check(extended[3].rd_fromDate == new DateTime(2026, 1, 1) && extended[3].rd_toDate == new DateTime(2026, 1, 31)
+            && extended[4].rd_fromDate == new DateTime(2026, 2, 1) && extended[4].rd_toDate == new DateTime(2026, 2, 28),
+            "calendar extension follows actual last month across year and February");
+        using (var db = Db()) Check(db.RentLicenses.Single(r => r.rentLicenseID == rental).rentLicense_to == new DateTime(2026, 2, 28),
+            "extension end follows appended schedule");
+        Check(Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=" + receipt + " FOR XML RAW")) == paidBefore,
+            "rental edit and extension preserve every paid period field");
+        Reject(() => workflow.CloseRental(rental), "calendar rental cannot close with unpaid periods");
+        string before = RentalSnapshot(rental);
+        var fifth = extended[4];
+        Reject(() => workflow.SavePayment(-1, rental, fifth.rentLicencesDetailsID, 40m, "OUT OF ORDER", DateTime.Today, 1, null),
+            "normalized calendar still requires earliest unpaid period");
+        Check(RentalSnapshot(rental) == before, "out-of-order payment rejection is atomic");
+
+        // Each mutation is confined to the disposable fixture and restored before the next case.
+        string[] invalid = {
+            "rd_mNo=1", "rd_mNo=6", "rd_fromDate='20250901',rd_toDate='20250930'",
+            "rd_fromDate='20250801',rd_toDate='20250831'", "rd_fromDate='20251102'",
+            "rd_toDate='20251201'", "rd_fromDate=NULL", "rd_toDate=NULL", "rd_amount=-1", "rd_amount=NULL", "rd_isPaid=NULL",
+            "rentLicPay_VouNo=N'INVALID UNPAID RECEIPT'"
+        };
+        int second = extended[1].rentLicencesDetailsID;
+        foreach (string mutation in invalid)
+        {
+            Sql("UPDATE dbo.RentLicensesDetails SET " + mutation + " WHERE rentLicencesDetailsID=" + second);
+            string invalidBefore = RentalSnapshot(rental);
+            Reject(() => workflow.SaveRental(rental, 2, 1, "INVALID", contractStart, 5, 2, 0m, Version(rental)), "calendar guard rejects " + mutation);
+            Check(RentalSnapshot(rental) == invalidBefore, "invalid calendar edit leaves all fields unchanged: " + mutation);
+            Sql("UPDATE dbo.RentLicensesDetails SET rd_mNo=2,rd_fromDate='20251101',rd_toDate='20251130',rd_amount=40,rd_isPaid=0,rentLicPay_VouNo=NULL WHERE rentLicencesDetailsID=" + second);
+        }
+        Sql("UPDATE dbo.RentLicenses SET rentLicense_noOfMonths=6 WHERE rentLicenseID=" + rental);
+        Reject(() => workflow.ChangeRate(rental, new DateTime(2025, 11, 1), 45m, Version(rental)), "calendar header count mismatch still rejected");
+        Sql("UPDATE dbo.RentLicenses SET rentLicense_noOfMonths=5 WHERE rentLicenseID=" + rental);
+        workflow.ChangeRate(rental, new DateTime(2025, 11, 1), 45m, Version(rental));
+        Check(Details(rental)[0].rd_amount == 40f && Details(rental).Skip(1).All(d => d.rd_amount == 45f), "calendar rate change affects only unpaid future periods");
+        Check(Convert.ToString(Sql("SELECT * FROM dbo.RentLicensesDetails WHERE rentLicencesDetailsID=" + receipt + " FOR XML RAW")) == paidBefore,
+            "calendar rate change leaves paid historical row untouched");
+        workflow.DeletePayment(receipt, rental, ReceiptToken(receipt));
+        Check(Details(rental)[0].rd_isPaid == false && Details(rental)[0].rd_fromDate == new DateTime(2025, 9, 1),
+            "explicit payment deletion clears only paid state and metadata, not normalized dates");
+        for (int i = 0; i < 5; i++) Pay(rental);
+        before = RentalSnapshot(rental);
+        Reject(() => workflow.SaveRental(rental, 2, 1, "SHORTEN PAID", contractStart, 4, 2, 0m, Version(rental)), "calendar shortening cannot remove a paid period");
+        Check(RentalSnapshot(rental) == before, "paid calendar shortening rejection is atomic");
+        workflow.CloseRental(rental);
+        using (var db = Db()) Check(db.RentLicenses.Single(r => r.rentLicenseID == rental).rentLicense_active == false, "fully paid calendar rental closes");
+        Reject(() => workflow.DeletePayment(receipt, rental, ReceiptToken(receipt)), "closed calendar rental remains financially read-only");
+
+        int zero = workflow.SaveRental(-1, 2, 1, "ZERO LEGACY", contractStart, 2, 1, 40m, null);
+        Sql("UPDATE dbo.RentLicensesDetails SET rd_fromDate=CASE rd_mNo WHEN 1 THEN '20250801' ELSE '20251001' END," +
+            "rd_toDate=CASE rd_mNo WHEN 1 THEN '20250831' ELSE '20251031' END,rd_amount=0 WHERE rentLicenseID=" + zero);
+        before = RentalSnapshot(zero);
+        Reject(() => Pay(zero), "zero legacy charge cannot create a receipt");
+        Check(RentalSnapshot(zero) == before, "zero payment rejection preserves unpaid flags");
+        Reject(() => workflow.SaveRental(zero, 2, 1, "ZERO EXTEND", contractStart, 3, 1, 0m, Version(zero)), "zero rate cannot create new extension charges");
+        Check(RentalSnapshot(zero) == before, "zero extension rejection is atomic");
+        workflow.SaveRental(zero, 2, 1, "ZERO EDIT", contractStart, 2, 2, 0m, Version(zero));
+        Check(Details(zero).All(d => d.rd_amount == 0 && d.rd_isPaid == false), "existing zero unpaid charges permit metadata edits without becoming paid");
+        Reject(() => workflow.CloseRental(zero), "zero balance does not allow closure of unpaid calendar rows");
+        int zeroFirst = Details(zero)[0].rentLicencesDetailsID;
+        Sql("UPDATE dbo.RentLicensesDetails SET rd_isPaid=1 WHERE rentLicencesDetailsID=" + zeroFirst);
+        Reject(() => workflow.SaveRental(zero, 2, 1, "ZERO PAID", contractStart, 2, 2, 0m, Version(zero)), "zero charge marked paid is rejected");
+        Sql("UPDATE dbo.RentLicensesDetails SET rd_isPaid=0 WHERE rentLicencesDetailsID=" + zeroFirst);
+        workflow.ChangeRate(zero, new DateTime(2025, 8, 1), 50m, Version(zero));
+        workflow.SaveRental(zero, 2, 1, "POSITIVE EXTEND", contractStart, 3, 2, 0m, Version(zero));
+        Check(Details(zero)[2].rd_fromDate == new DateTime(2025, 11, 1) && Details(zero)[2].rd_amount == 50,
+            "reviewed positive rate enables calendar extension after zero legacy schedule");
+        workflow.DeleteRental(zero);
+        // Closed synthetic rental is removed directly only to isolate the existing harness's later runs.
+        Sql("DELETE dbo.RentLicensesDetails WHERE rentLicenseID=" + rental + "; DELETE dbo.RentLicenses WHERE rentLicenseID=" + rental);
+        Console.WriteLine("PASS: normalized calendar lifecycle, gaps, extensions, paid history, zero unpaid charges and strict corruption guards.");
+    }
+    private static void FormChecks(string output, int receiptId, int rentalId, bool interactive = false, bool calendar = false)
     {
         string config = Path.Combine(output, "LicenceRental.Ui.config");
         new XDocument(new XElement("configuration", new XElement("connectionStrings", new XElement("add",
@@ -244,6 +344,7 @@ internal static class LicenceRentalTests
         try {
             var smoke = (LicenceRentalFormSmoke)domain.CreateInstanceAndUnwrap(Assembly.GetExecutingAssembly().FullName, typeof(LicenceRentalFormSmoke).FullName);
             if (interactive) smoke.RunInteractive();
+            else if (calendar) Check(smoke.CalendarPreview(rentalId), "calendar form previews extension, shortening and restored original contract end");
             else Check(smoke.Run(receiptId, rentalId, output), "historical receipt and Arabic form rendering");
         }
         finally { AppDomain.Unload(domain); File.Delete(config); }
@@ -550,6 +651,31 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
         return true;
     }
 
+    public bool CalendarPreview(int rentalId)
+    {
+        RegisterTelerikLicense();
+        MainClass.userID = 1; MainClass.userGroupID = 1; MainClass.isSuperUser = true;
+        using (var form = new frmRentALicense())
+        {
+            ShowOffscreen(form);
+            var rentals = (System.Collections.Generic.List<RentLicens>)Field(form, "lstLicense");
+            form.GetType().GetField("position1", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(form, rentals.FindIndex(r => r.rentLicenseID == rentalId));
+            Call(form, "bindData1", Type.EmptyTypes);
+            Click(form, "btnEdit_Click1");
+            var months = (System.Windows.Forms.NumericUpDown)Field(form, "txtNoOfmonths");
+            var end = (System.Windows.Forms.DateTimePicker)Field(form, "txtTo1");
+            DateTime originalEnd = end.Value;
+            months.Value = 5;
+            if (end.Value != new DateTime(2026, 2, 28)) return false;
+            months.Value = 2;
+            if (end.Value != new DateTime(2025, 11, 30)) return false;
+            months.Value = 3;
+            if (end.Value != originalEnd) return false;
+            Click(form, "btnCancel_Click1");
+        }
+        return true;
+    }
+
     private static void PaymentSearchChecks(int receiptId)
     {
         using (var db = new BarakeitAlkheirEntities())
@@ -567,13 +693,13 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
                     var grid = (Telerik.WinControls.UI.RadGridView)Field(form, "GView");
                     foreach (string filter in new[] { "", null, "NO-MATCH" })
                     {
-                        Call(form, "getData", new[] { typeof(string), typeof(string), typeof(string), typeof(string), typeof(string) }, filter, "", "SEARCH-TEST", "", "");
+                        Call(form, "getData", new[] { typeof(string), typeof(string), typeof(string), typeof(string) }, filter, "", "SEARCH-TEST", "");
                         bool found = grid.Rows.Any(r => Convert.ToInt32(r.Cells[0].Value) == receiptId);
                         if (found != string.IsNullOrEmpty(filter)) throw new Exception("Blank vouchers must be searchable only when the voucher filter is absent.");
                     }
                     detail.rentLicPay_VouNo = "RECEIPT-TEST";
                     db.SaveChanges();
-                    Call(form, "getData", new[] { typeof(string), typeof(string), typeof(string), typeof(string), typeof(string) }, "CEIPT", "", "SEARCH-TEST", "", "");
+                    Call(form, "getData", new[] { typeof(string), typeof(string), typeof(string), typeof(string) }, "CEIPT", "", "SEARCH-TEST", "");
                     if (!grid.Rows.Any(r => Convert.ToInt32(r.Cells[0].Value) == receiptId)) throw new Exception("Voucher substring search regressed.");
                 }
             }

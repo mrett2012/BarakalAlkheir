@@ -837,7 +837,16 @@ namespace BarakalAlkheir.Lic
             if (change1 == "" || txtNoOfmonths.Value < 1) return;
             try
             {
-                txtTo1.Value = LicenseRentalRules.InstalmentEnd(txtDateFrom1.Value, (int)txtNoOfmonths.Value);
+                int months = (int)txtNoOfmonths.Value;
+                bool calendarSchedule = change1 == "edit" && LicenseRentalRules.IsCalendarSchedule(displayedSchedule)
+                    && displayedSchedule.Any(d => d.rd_fromDate != LicenseRentalRules.InstalmentStart(txtDateFrom1.Value, d.rd_mNo.Value)
+                        || d.rd_toDate != LicenseRentalRules.InstalmentEnd(txtDateFrom1.Value, d.rd_mNo.Value));
+                if (calendarSchedule)
+                    txtTo1.Value = months == displayedSchedule.Count ? (lstLicense[position1].rentLicense_to ?? DateTime.Today)
+                        : months < displayedSchedule.Count ? displayedSchedule.Single(d => d.rd_mNo == months).rd_toDate.Value
+                        : LicenseRentalRules.InstalmentEnd(displayedSchedule.Last().rd_fromDate.Value, months - displayedSchedule.Count + 1);
+                else
+                    txtTo1.Value = LicenseRentalRules.InstalmentEnd(txtDateFrom1.Value, months);
                 txtRentalAmount1_TextChanged(sender, e);
             }
             catch (ArgumentOutOfRangeException) { MessageBox.Show("مدة العقد تتجاوز نطاق التاريخ المتاح"); }

@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
+using BarakalAlkheir.Model;
 
 namespace BarakalAlkheir.Lic
 {
@@ -30,6 +33,23 @@ namespace BarakalAlkheir.Lic
         {
             return new DateTime(instalmentStart.Year, instalmentStart.Month, 15)
                 .AddMonths(instalmentStart.Day > CutoffDay ? 1 : 0);
+        }
+
+        internal static bool IsCalendarSchedule(IEnumerable<RentLicensesDetail> details)
+        {
+            var ordered = details.OrderBy(d => d.rd_mNo).ToList();
+            if (ordered.Count == 0) return false;
+            DateTime? previousMonth = null;
+            for (int index = 0; index < ordered.Count; index++)
+            {
+                var detail = ordered[index];
+                if (detail.rd_mNo != index + 1 || !detail.rd_fromDate.HasValue || !detail.rd_toDate.HasValue) return false;
+                DateTime month = new DateTime(detail.rd_fromDate.Value.Year, detail.rd_fromDate.Value.Month, 1);
+                if (detail.rd_fromDate != month || detail.rd_toDate != month.AddMonths(1).AddDays(-1)
+                    || (previousMonth.HasValue && month <= previousMonth.Value)) return false;
+                previousMonth = month;
+            }
+            return true;
         }
 
         internal static DateTime PeriodStart(DateTime month)

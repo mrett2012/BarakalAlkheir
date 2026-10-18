@@ -597,7 +597,6 @@ namespace BarakalAlkheir.Lic
                     }
 
 
-                    var paidTotals = LicenseRentalReports.PaidByInstalment(db);
                     if (!chkShowOldPayment.Checked) val = val.Where(c => c.rentLicense_active == true).ToList();
                     var newVal = from c in val
                                  select new
@@ -620,7 +619,7 @@ namespace BarakalAlkheir.Lic
                                      PaymentDate = c.PaymentDate,
                                      Amount = c.Amount,
                                      rentLicPay_VouNo = c.rentLicPay_VouNo,
-                                     rd_isPaid = (bool?)(LicenseRentalReports.Paid(paidTotals, c.DetailId) == LicenseRentalRules.Amount(c.Amount))
+                                     rd_isPaid = c.rd_isPaid
 
                                  };
 
@@ -651,7 +650,7 @@ namespace BarakalAlkheir.Lic
                         dr["PaymentDate"] = item.PaymentDate.HasValue ? LicenseRentalRules.FormatDate(item.PaymentDate.Value) : "";
                         dr["Amount"] = item.Amount;
                         dr["extra1"] = item.rentLicPay_VouNo;
-                        if (item.rd_isPaid.Value)
+                        if (item.rd_isPaid == true)
                         {
                             dr["extra2"] = "مدفوع";
                         }

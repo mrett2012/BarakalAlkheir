@@ -70,6 +70,7 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
         {
             internal RentLicens Rental;
             internal List<RentLicensesDetail> Details;
+            internal bool CalendarSchedule;
             internal bool HasPayments { get { return Details.Any(d => d.rd_isPaid == true); } }
         }
 
@@ -85,19 +86,26 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                 details.Count != rental.rentLicense_noOfMonths || details.Any(d => !d.rd_mNo.HasValue) ||
                 details.Select(d => d.rd_mNo).Distinct().Count() != details.Count)
                 throw new InvalidOperationException(error);
+            bool anchoredSchedule = true;
             foreach (var detail in details)
             {
                 if (detail.rd_mNo < 1 || detail.rd_mNo > details.Count ||
-                    detail.rd_fromDate != LicenseRentalRules.InstalmentStart(rental.rentLicense_from.Value, detail.rd_mNo.Value) ||
-                    detail.rd_toDate != LicenseRentalRules.InstalmentEnd(rental.rentLicense_from.Value, detail.rd_mNo.Value) ||
-                    LicenseRentalRules.Amount(detail.rd_amount) <= 0 || !detail.rd_isPaid.HasValue)
+                    !detail.rd_fromDate.HasValue || !detail.rd_toDate.HasValue ||
+                    LicenseRentalRules.Amount(detail.rd_amount) < 0 || !detail.rd_isPaid.HasValue ||
+                    (detail.rd_amount == 0 && detail.rd_isPaid != false))
                     throw new InvalidOperationException(error);
+                anchoredSchedule &= detail.rd_fromDate == LicenseRentalRules.InstalmentStart(rental.rentLicense_from.Value, detail.rd_mNo.Value)
+                    && detail.rd_toDate == LicenseRentalRules.InstalmentEnd(rental.rentLicense_from.Value, detail.rd_mNo.Value);
                 if (detail.rd_isPaid == false && (detail.rentLicPay_VouNo != null || detail.rentLicPay_PaymentDate.HasValue ||
                     detail.rentLicPay_mandoubID.HasValue || detail.payment_added_Date.HasValue || detail.payment_edited_Date.HasValue ||
                     detail.payment_addedBy.HasValue || detail.payment_editedBy.HasValue || detail.legacyPaymentID.HasValue))
                     throw new InvalidOperationException(error);
             }
-            return new Ledger { Rental = rental, Details = details };
+            // Historical calendar corrections preserve the contract dates and may preserve gaps.
+            // Validate the complete stored schedule without rebuilding paid periods from the header.
+            bool calendarSchedule = LicenseRentalRules.IsCalendarSchedule(details);
+            if (!anchoredSchedule && !calendarSchedule) throw new InvalidOperationException(error);
+            return new Ledger { Rental = rental, Details = details, CalendarSchedule = !anchoredSchedule && calendarSchedule };
         }
 
         private static DateTime NextEdit(DateTime? previous)
@@ -148,6 +156,7 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                     throw new InvalidOperationException("الرخصة مؤجرة بالفعل");
                 RentLicens rental;
                 List<RentLicensesDetail> details;
+                bool calendarSchedule = false, durationChanged = true;
                 if (rentalId <= 0)
                 {
                     if (initialAmount <= 0) throw new InvalidOperationException("قيمة الإيجار يجب أن تكون أكبر من صفر");
@@ -163,6 +172,8 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                     var ledger = LoadLedger(db, rentalId);
                     rental = ledger.Rental;
                     details = ledger.Details;
+                    calendarSchedule = ledger.CalendarSchedule;
+                    durationChanged = rental.rentLicense_noOfMonths != months;
                     if (rental.edited_Date != expectedEdit) throw new RentalChangedException();
                     if (rental.rentLicense_from.Value.Date != start.Date)
                         throw new InvalidOperationException("لا يمكن تغيير تاريخ بداية العقد");
@@ -177,9 +188,14 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                     }
                 }
                 decimal rate = details.Count == 0 ? initialAmount : LicenseRentalRules.Amount(details.OrderBy(d => d.rd_mNo).Last().rd_amount);
+                if (months > details.Count && rate <= 0)
+                    throw new InvalidOperationException("قيمة الإيجار يجب أن تكون أكبر من صفر قبل إضافة أقساط");
                 for (int month = details.Count + 1; month <= months; month++)
                 {
-                    var detail = NewDetail(rental.rentLicenseID, start, month, rate);
+                    var detail = calendarSchedule
+                        ? NewDetail(rental.rentLicenseID, details.OrderBy(d => d.rd_mNo).Last().rd_fromDate.Value.AddMonths(1), 1, rate)
+                        : NewDetail(rental.rentLicenseID, start, month, rate);
+                    detail.rd_mNo = month;
                     db.RentLicensesDetails.Add(detail);
                     details.Add(detail);
                 }
@@ -188,7 +204,8 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                 rental.rentLicenseNo = number;
                 rental.rentLicense_noOfMonths = months;
                 rental.rentLicense_NoOfSeats = seats;
-                rental.rentLicense_to = end;
+                if (!calendarSchedule || durationChanged)
+                    rental.rentLicense_to = calendarSchedule ? details.OrderBy(d => d.rd_mNo).Last().rd_toDate : end;
                 // The legacy REAL summary is approximate; authoritative totals are calculated from the schedule in decimal.
                 rental.rentLicense_DamanAmount = (float)details.Sum(d => LicenseRentalRules.Amount(d.rd_amount));
                 rental.rentLicense_RentalAmount = details.OrderBy(d => d.rd_mNo).Last().rd_amount;
@@ -243,6 +260,7 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
             string voucher, DateTime paymentDate, int collectorId, DateTime? expectedEdit)
         {
             LicenseRentalRules.ValidateText(voucher);
+            if (displayedAmount <= 0) throw new InvalidOperationException("قيمة الدفعة يجب أن تكون أكبر من صفر");
             if (paymentDate.Date < new DateTime(1753, 1, 1)) throw new InvalidOperationException("تاريخ الدفع غير صحيح");
             return Write(db => {
                 RequirePermission(db, "frmRentLicensePayment", paymentId <= 0 ? "add" : "edit");
