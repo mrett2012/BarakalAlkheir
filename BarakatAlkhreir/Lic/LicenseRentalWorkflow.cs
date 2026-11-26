@@ -74,13 +74,34 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
             internal bool HasPayments { get { return Details.Any(d => d.rd_isPaid == true); } }
         }
 
-        private static Ledger LoadLedger(BarakeitAlkheirEntities db, int rentalId)
+        private static bool HasReceiptData(RentLicensesDetail detail)
+        {
+            return detail.rentLicPay_VouNo != null || detail.rentLicPay_PaymentDate.HasValue ||
+                detail.rentLicPay_mandoubID.HasValue || detail.payment_added_Date.HasValue || detail.payment_edited_Date.HasValue ||
+                detail.payment_addedBy.HasValue || detail.payment_editedBy.HasValue || detail.legacyPaymentID.HasValue;
+        }
+
+        private static Ledger LoadLedger(BarakeitAlkheirEntities db, int rentalId, bool paymentScope = false)
         {
             var rental = db.RentLicenses.FirstOrDefault(r => r.rentLicenseID == rentalId);
             RequireActive(rental);
             var details = db.RentLicensesDetails.Where(d => d.rentLicenseID == rentalId)
                 .OrderBy(d => d.rd_fromDate).ThenBy(d => d.rd_mNo).ThenBy(d => d.rentLicencesDetailsID).ToList();
             const string error = "توجد بيانات غير متطابقة في العقد أو الأقساط أو المدفوعات. يجب مراجعتها قبل التعديل";
+            if (paymentScope)
+            {
+                // A payment changes one instalment. Irregular paid history (duplicate, missing or out-of-order
+                // historical months, header count drift) must not block collecting the unpaid instalments, so only
+                // the paid state of every row and the unpaid rows that decide the next due month are validated.
+                foreach (var detail in details)
+                {
+                    if (!detail.rd_isPaid.HasValue ||
+                        (detail.rd_isPaid == false && (!detail.rd_fromDate.HasValue || !detail.rd_toDate.HasValue ||
+                            LicenseRentalRules.Amount(detail.rd_amount) < 0 || HasReceiptData(detail))))
+                        throw new InvalidOperationException(error);
+                }
+                return new Ledger { Rental = rental, Details = details };
+            }
             if (!rental.rentLicense_from.HasValue || !rental.rentLicense_noOfMonths.HasValue ||
                 rental.rentLicense_noOfMonths < 1 || rental.rentLicense_noOfMonths > 1000 ||
                 details.Count != rental.rentLicense_noOfMonths || details.Any(d => !d.rd_mNo.HasValue) ||
@@ -96,9 +117,7 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                     throw new InvalidOperationException(error);
                 anchoredSchedule &= detail.rd_fromDate == LicenseRentalRules.InstalmentStart(rental.rentLicense_from.Value, detail.rd_mNo.Value)
                     && detail.rd_toDate == LicenseRentalRules.InstalmentEnd(rental.rentLicense_from.Value, detail.rd_mNo.Value);
-                if (detail.rd_isPaid == false && (detail.rentLicPay_VouNo != null || detail.rentLicPay_PaymentDate.HasValue ||
-                    detail.rentLicPay_mandoubID.HasValue || detail.payment_added_Date.HasValue || detail.payment_edited_Date.HasValue ||
-                    detail.payment_addedBy.HasValue || detail.payment_editedBy.HasValue || detail.legacyPaymentID.HasValue))
+                if (detail.rd_isPaid == false && HasReceiptData(detail))
                     throw new InvalidOperationException(error);
             }
             // Historical calendar corrections preserve the contract dates and may preserve gaps.
@@ -264,7 +283,7 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
             if (paymentDate.Date < new DateTime(1753, 1, 1)) throw new InvalidOperationException("تاريخ الدفع غير صحيح");
             return Write(db => {
                 RequirePermission(db, "frmRentLicensePayment", paymentId <= 0 ? "add" : "edit");
-                var ledger = LoadLedger(db, rentalId);
+                var ledger = LoadLedger(db, rentalId, true);
                 if (!db.Employees.Any(e => e.employeeID == collectorId && e.emp_isMandoub == true))
                     throw new InvalidOperationException("يرجى اختيار مندوب صحيح");
                 var detail = ledger.Details.FirstOrDefault(d => d.rentLicencesDetailsID == detailId);
@@ -301,7 +320,7 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
         {
             Write(db => {
                 RequirePermission(db, "frmRentLicensePayment", "delete");
-                var ledger = LoadLedger(db, rentalId);
+                var ledger = LoadLedger(db, rentalId, true);
                 var detail = ledger.Details.FirstOrDefault(d => d.rentLicencesDetailsID == paymentId && d.rd_isPaid == true);
                 if (detail == null || detail.payment_edited_Date != expectedEdit) throw new RentalChangedException();
                 detail.rentLicPay_VouNo = null;

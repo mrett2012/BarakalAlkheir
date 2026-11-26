@@ -233,6 +233,43 @@ internal static class LicenceRentalTests
         Check(Convert.ToInt32(Sql("SELECT COUNT(*) FROM sys.check_constraints WHERE name='CK_LicenceInstalment_PaymentState'")) == 0, "constraint rollback is idempotent");
         Check(Convert.ToInt32(Sql("SELECT COUNT(*) FROM dbo.RentLicensesDetails WHERE rd_isPaid=1")) == 2, "constraint rollback preserves payments");
         CalendarScheduleChecks(output);
+        IrregularHistoryPaymentChecks();
+    }
+
+    private static void IrregularHistoryPaymentChecks()
+    {
+        DateTime start = new DateTime(2025, 1, 1);
+        int rental = workflow.SaveRental(-1, 2, 1, "IRREGULAR", start, 6, 1, 55m, null);
+        for (int i = 0; i < 4; i++) Pay(rental);
+        // Model unrepaired legacy history: paid ordinal 2 sits on March, duplicating ordinal 3 and leaving February uncovered.
+        Sql("UPDATE dbo.RentLicensesDetails SET rd_fromDate='20250301',rd_toDate='20250331' WHERE rd_mNo=2 AND rentLicenseID=" + rental);
+        string before = RentalSnapshot(rental);
+        Reject(() => workflow.SaveRental(rental, 2, 1, "IRREGULAR EDIT", start, 6, 2, 0m, Version(rental)), "contract edit still rejects irregular paid history");
+        Reject(() => workflow.SavePayment(-1, rental, Details(rental)[5].rentLicencesDetailsID, 55m, "SKIP", DateTime.Today, 1, null),
+            "irregular history still requires the earliest unpaid instalment");
+        Check(RentalSnapshot(rental) == before, "irregular history rejections are atomic");
+        int fifth = Details(rental)[4].rentLicencesDetailsID;
+        int paid = Pay(rental);
+        Check(paid == fifth && Receipt(paid).rd_isPaid == true, "irregular paid history does not block paying the next unpaid instalment");
+        Check(Details(rental)[1].rd_fromDate == new DateTime(2025, 3, 1), "payment leaves irregular paid history unchanged");
+        workflow.SavePayment(paid, rental, paid, 55m, "IRREGULAR EDIT", DateTime.Today, 1, ReceiptToken(paid));
+        Check(Receipt(paid).rentLicPay_VouNo == "IRREGULAR EDIT", "irregular paid history does not block receipt edits");
+        workflow.DeletePayment(paid, rental, ReceiptToken(paid));
+        Check(Details(rental)[4].rd_isPaid == false, "irregular paid history does not block receipt deletion");
+        foreach (string mutation in new[] { "rentLicPay_VouNo=N'UNPAID RESIDUE'", "rd_fromDate=NULL", "rd_amount=NULL" })
+        {
+            Sql("UPDATE dbo.RentLicensesDetails SET " + mutation + " WHERE rd_mNo=6 AND rentLicenseID=" + rental);
+            Reject(() => workflow.SavePayment(-1, rental, fifth, 55m, "BAD UNPAID", DateTime.Today, 1, null), "invalid unpaid instalment still blocks payments: " + mutation);
+            Sql("UPDATE dbo.RentLicensesDetails SET rentLicPay_VouNo=NULL,rd_fromDate='20250601',rd_amount=55 WHERE rd_mNo=6 AND rentLicenseID=" + rental);
+        }
+        Sql("UPDATE dbo.RentLicensesDetails SET rd_isPaid=NULL WHERE rd_mNo=1 AND rentLicenseID=" + rental);
+        Reject(() => Pay(rental), "missing paid flag still blocks payments");
+        Sql("UPDATE dbo.RentLicensesDetails SET rd_isPaid=1 WHERE rd_mNo=1 AND rentLicenseID=" + rental);
+        Pay(rental);
+        Check(Details(rental).Count(d => d.rd_isPaid == true) == 5, "payment succeeds after unpaid rows are valid again");
+        // Synthetic rental with payments is removed directly only to isolate later harness runs.
+        Sql("DELETE dbo.RentLicensesDetails WHERE rentLicenseID=" + rental + "; DELETE dbo.RentLicenses WHERE rentLicenseID=" + rental);
+        Console.WriteLine("PASS: payments ignore irregular paid history while contract edits and unpaid-row guards stay strict.");
     }
 
     private static string RentalSnapshot(int rentalId)
