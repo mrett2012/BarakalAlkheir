@@ -1,443 +1,338 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Data;
 using System.Drawing;
-using System.Text;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Forms;
-using Telerik.WinControls;
 using BarakalAlkheir.Model;
-using System.Transactions;
-using BarakalAlkheir.Sponsor;
+using BarakalAlkheir.components;
+using Telerik.WinControls.UI;
+using static BarakalAlkheir.Lic.PaymentLayout;
 
 namespace BarakalAlkheir.Lic
 {
-    public partial class frmRentLicensePayment : Telerik.WinControls.UI.RadForm
+    public partial class frmRentLicensePayment : RadForm
     {
-        string change = "";
-        int position = 0;
-        List<RentLicensesDetail> paidDetails = null;
-
-        components.banner mainbar = new components.banner("frmRentLicensePayment");
-
-        int licenceID = -1;
-        int rentID = -1;
-        int totalRow = 0;
-        int rentLiID = -1;
-        int _rentLicencesDetailsID = -1;
+        private PaymentContract contract;
+        private int resultPage;
+        private int lastCollector = -1;
+        private bool canAdd, canEdit, canDelete, canFind, loadingAreas;
 
         public frmRentLicensePayment()
         {
             InitializeComponent();
-            txtrentLicPay_PaymentDate.ShowCheckBox = true;
-            txtrentLicPay_PaymentDate.ValueChanged += (sender, e) => UpdatePaymentDateFormat();
-        }
-
-        private void UpdatePaymentDateFormat()
-        {
-            txtrentLicPay_PaymentDate.Format = DateTimePickerFormat.Custom;
-            txtrentLicPay_PaymentDate.CustomFormat = txtrentLicPay_PaymentDate.Checked ? AppDateFormat.PickerFormat : " ";
-        }
-
-        private void SetPaymentDate(DateTime? date)
-        {
-            txtrentLicPay_PaymentDate.Value = date ?? DateTime.Today;
-            txtrentLicPay_PaymentDate.Checked = date.HasValue;
-            UpdatePaymentDateFormat();
         }
 
         private void frmRentLicensePayment_Load(object sender, EventArgs e)
         {
-            BarakalAlkheir.components.FormLoading.Attach(this, this.frmRentLicensePayment_LoadData);
-        }
-
-        private async System.Threading.Tasks.Task frmRentLicensePayment_LoadData(object sender, EventArgs e)
-        {
-            try
+            FormLoading.Attach(this, async (s, args) =>
             {
-                mainbar.Dock = DockStyle.Top;
-                await mainbar.AddToAsync(this);
-
-                mainbar.btnAdd.Click += new EventHandler(btnAdd_Click);
-                mainbar.btnEdit.Click += new EventHandler(btnEdit_Click);
-                mainbar.btnDelete.Click += new EventHandler(btnDelete_Click);
-                mainbar.btnCancel.Click += new EventHandler(btnCancel_Click);
-                mainbar.btnSave.Click += new EventHandler(btnSave_Click);
-                mainbar.btnFind.Click += new EventHandler(btnFind_Click);
-                mainbar.btnFirst.Click += new EventHandler(btnFirst_Click);
-                mainbar.btnPrevious.Click += new EventHandler(btnPrevious_Click);
-                mainbar.btnNext.Click += new EventHandler(btnNext_Click);
-                mainbar.btnLast.Click += new EventHandler(btnLast_Click);
-                mainbar.btnExit.Click += new EventHandler(btnExit_Click);
-
-                disableControls();
-                await PublicClass.bindMandoubAsync(cmbMandoub);
-                await BarakalAlkheir.components.FormLoading.ReadAsync(this, getTotalRow);
-                await BarakalAlkheir.components.FormLoading.ReadAsync(this, getData);
-                bindData();
-
-
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.Message);
-            }
+                var events = MainClass.isSuperUser ? new List<string>() :
+                    await FormLoading.ReadAsync(this, () => banner.ReadSecurity("frmRentLicensePayment"));
+                SetPermissions(events, MainClass.isSuperUser);
+                search.Focus();
+            });
         }
 
-
-        void btnAdd_Click(object sender, EventArgs e)
+        private void SetPermissions(List<string> events, bool superUser)
         {
-            change = "add";
-            rentID = -1;
-            _rentLicencesDetailsID = -1;
-            lblID.Text = "-1";
-            enableControls();
-            txtrentLicPay_VouNo.Text = "";
-            txtrentLicPay_Amount.Text = "0";
-            SetPaymentDate(DateTime.Today);
-            txtrentLicPay_ForDate.Value = DateTime.Today;
-            cmbMandoub.SelectedIndex = 0;
-            txtlicenseNo.Text = "";
-            txtrentLicenseNo.Text = "";
-            txtcommercialName.Text = "";
-            txtCustomerName.Text = "";
+            canAdd = superUser || events.Contains("add");
+            canEdit = superUser || events.Contains("edit");
+            canDelete = superUser || events.Contains("delete");
+            canFind = superUser || events.Any(e => e == "view" || e == "search" || e == "delete" || e == "print");
+            filters.Enabled = search.Enabled = btnSearch.Enabled = btnFindLicenses.Enabled = canFind || canAdd || canEdit;
+            btnFind.Visible = canFind;
+            UpdateActions();
         }
 
-        void btnEdit_Click(object sender, EventArgs e)
+        private RentLicensesDetail Selected
         {
-            if (lblID.Text != "-1")
-            {
-                change = "edit";
-                enableControls();
-            }
+            get { return history.CurrentRow == null ? null : history.CurrentRow.Tag as RentLicensesDetail; }
         }
 
-        void btnDelete_Click(object sender, EventArgs e)
+        private void UpdateActions()
         {
-            try
-            {
-                if (lblID.Text == "-1" || MessageBox.Show("هل تريد الحذف ؟", "Confirmation Of Deleting",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                new LicenseRentalWorkflow().DeletePayment(int.Parse(lblID.Text), rentID, paidDetails[0].payment_edited_Date);
-                getTotalRow();
-                getData();
-                bindData();
-            }
-            catch (Exception ex) { MessageBox.Show(ex.Message); }
+            bool active = contract != null && contract.Active;
+            bool paid = Selected != null && Selected.rd_isPaid == true;
+            string name;
+            collector.Visible = paid && contract != null;
+            collector.Text = paid && contract != null
+                ? "المندوب   " + (contract.Collectors.TryGetValue(Selected.rentLicPay_mandoubID ?? -1, out name) ? name : "—")
+                : "";
+            btnAdd.Visible = canAdd && !results.Visible;
+            btnAdd.Enabled = active && contract.Next != null;
+            btnEdit.Visible = canEdit && paid;
+            btnDelete.Visible = canDelete && paid;
+            btnEdit.Enabled = btnDelete.Enabled = active && paid;
         }
 
-        void btnCancel_Click(object sender, EventArgs e)
+        private void ShowMessage(string text, bool error = false)
         {
-            change = "";
-            disableControls();
-            bindData();
+            message.ForeColor = error ? Danger : Teal;
+            message.Text = text;
         }
 
-        void btnSave_Click(object sender, EventArgs e)
+        private void ClearContract()
         {
-            try
-            {
-                if (change != "add" && change != "edit") return;
-                if (!txtrentLicPay_PaymentDate.Checked)
-                    throw new InvalidOperationException("يرجى إدخال تاريخ الدفع الصحيح؛ تاريخ الدفع الأصلي غير متوفر");
-                int collector;
-                if (cmbMandoub.SelectedValue == null || !int.TryParse(cmbMandoub.SelectedValue.ToString(), out collector))
-                    throw new InvalidOperationException("يرجى اختيار المندوب");
-                bool adding = change == "add";
-                int id = new LicenseRentalWorkflow().SavePayment(adding ? -1 : int.Parse(lblID.Text),
-                    rentID, _rentLicencesDetailsID, LicenseRentalRules.ParsePositiveAmount(txtrentLicPay_Amount.Text),
-                    txtrentLicPay_VouNo.Text, txtrentLicPay_PaymentDate.Value.Date, collector,
-                    adding ? null : paidDetails[0].payment_edited_Date);
-                change = "";
-                disableControls();
-                getTotalRow();
-                getData(id);
-                bindData();
-            }
-            catch (RentalChangedException ex)
-            {
-                MessageBox.Show(ex.Message);
-                if (change == "add") getLastPayment(rentID);
-                else { getData(int.Parse(lblID.Text)); bindData(); }
-            }
-            catch (Exception ex) { MessageBox.Show(ex.Message); }
+            contract = null;
+            txtlicenseNo.Text = txtrentLicenseNo.Text = txtcommercialName.Text = txtCustomerName.Text = "—";
+            results.Rows.Clear();
+            history.Rows.Clear();
+            results.Visible = btnSelect.Visible = false;
+            previous.Visible = next.Visible = false;
+            history.Visible = true;
+            title.Text = "سجل الأقساط";
+            UpdateActions();
         }
 
-        void btnFind_Click(object sender, EventArgs e)
+        private void SearchChanged(object sender, EventArgs e)
         {
-            
-            frmfindLicencesPayment frm = new frmfindLicencesPayment();
-            frm.ShowDialog();
-            if (frm.found)
-            {
-                getData(frm.licID);
-                bindData();
-            }
+            if (contract != null || results.Visible) ClearContract();
+            ShowMessage("أدخل قيمة في حقل واحد أو أكثر ثم اضغط بحث أو Enter");
         }
 
-        void btnFirst_Click(object sender, EventArgs e)
+        private void ResetFilters()
         {
-            if (position > 0)
-            {
-                position = 0;
-                getData();
-                bindData();
-            }
+            foreach (var input in new[] { search, licenceFilter, companyFilter, linkFilter, civilFilter, automatedFilter, unifiedFilter })
+                input.Clear();
+            if (governorate.SelectedIndex > 0) governorate.SelectedIndex = 0;
+            SearchChanged(this, EventArgs.Empty);
         }
 
-        void btnPrevious_Click(object sender, EventArgs e)
+        private async void ToggleAdvanced(object sender, EventArgs e)
         {
-            if (position > 0)
-            {
-                position -= 1;
-                getData();
-                bindData();
-            }
-        }
-
-        void btnNext_Click(object sender, EventArgs e)
-        {
-            if (position < totalRow - 1)
-            {
-                position += 1;
-                getData();
-                bindData();
-            }
-        }
-
-        void btnLast_Click(object sender, EventArgs e)
-        {
-            if (position < totalRow - 1)
-            {
-                position = totalRow - 1;
-                getData();
-                bindData();
-            }
-        }
-
-        void btnExit_Click(object sender, EventArgs e)
-        {
-            Close();
-        }
-
-        private void disableControls()
-        {
-            mainbar.enableButtons();
-
-
-            txtcommercialName.ReadOnly = true;
-            txtlicenseNo.ReadOnly = true;
-            txtCustomerName.ReadOnly = true;
-            txtlicenseNo.ReadOnly = true;
-            txtrentLicenseNo.ReadOnly = true;
-
-            
-            txtrentLicPay_VouNo.ReadOnly = true;
-            txtrentLicPay_Amount.ReadOnly = true;
-            cmbMandoub.Enabled = false;
-            txtrentLicPay_ForDate.Enabled = false;
-            txtrentLicPay_PaymentDate.Enabled = false;
-            btnFindLicenses.Enabled = false;
-
-        }
-
-        private void enableControls()
-        {
-            mainbar.disableButton();
-
-            txtrentLicPay_VouNo.ReadOnly = false;
-            //txtrentLicPay_Amount.ReadOnly = false;
-            cmbMandoub.Enabled = true;
-            //txtrentLicPay_ForDate.Enabled = true;
-            txtrentLicPay_PaymentDate.Enabled = true;
-            btnFindLicenses.Enabled = change == "add";
-
-        }
-
-        private void getTotalRow()
-        {
-            using (BarakeitAlkheirEntities db = new BarakeitAlkheirEntities())
-            {
-                var no = db.RentLicensesDetails.Count(d => d.rd_isPaid == true);
-                totalRow = no;
-                if (totalRow > 0)
-                    position = totalRow - 1;
-            }
-        }
-        private void getData()
-        {
-            using (BarakeitAlkheirEntities db = new BarakeitAlkheirEntities())
-            {
-
-                var val = (from c in db.RentLicensesDetails.Include("RentLicens").Where(d => d.rd_isPaid == true)
-                           orderby c.rentLicencesDetailsID
-                           select c).ToList();
-
-                 RentLicensesDetail val1 = null;
-                 if (val.Count > 0)
-                 {
-                     val1 = new RentLicensesDetail();
-                     position = Math.Min(Math.Max(position, 0), val.Count - 1);
-                     val1 = val.ElementAt(position);
-                 }
-
-                paidDetails = new List<RentLicensesDetail>();
-
-                if(val1!=null)
-                paidDetails.Add(val1);
-                
-                
-            }
-        }
-
-        private void getData(int _ID)
-        {
-            using (BarakeitAlkheirEntities db = new BarakeitAlkheirEntities())
-            {
-
-                var val = (from c in db.RentLicensesDetails.Include("RentLicens").Where(d => d.rd_isPaid == true)
-                           orderby c.rentLicencesDetailsID
-                           select c).ToList();
-
-                RentLicensesDetail val1 = null;
-                if (val.Count > 0)
+            advanced.Visible = !advanced.Visible;
+            btnFindLicenses.Text = advanced.Visible ? "إخفاء المزيد" : "بحث متقدم";
+            if (advanced.Visible && governorate.Items.Count == 0)
+                await FormLoading.RunAsync(this, async () =>
                 {
-                    val1 = new RentLicensesDetail();
-                    position = val.FindIndex(cc => cc.rentLicencesDetailsID == _ID);
-                    position = Math.Min(Math.Max(position, 0), val.Count - 1);
-                     val1 = val.ElementAt(position);
-                }
-
-                paidDetails = new List<RentLicensesDetail>();
-
-                if (val1 != null)
-                    paidDetails.Add(val1);
-
-
-            }
-        }
-
-        private void bindData()
-        {
-            if (paidDetails.Count > 0)
-            {
-
-                txtrentLicPay_VouNo.Text = paidDetails[0].rentLicPay_VouNo;
-                txtrentLicPay_Amount.Text = (paidDetails[0].rd_amount ?? 0).ToString();
-                
-                txtrentLicPay_ForDate.Value = paidDetails[0].rd_fromDate.HasValue ? LicenseRentalRules.BillingDate(paidDetails[0].rd_fromDate.Value) : DateTime.Today;
-                SetPaymentDate(paidDetails[0].rentLicPay_PaymentDate);
-
-                cmbMandoub.SelectedIndex = 0;
-                for (int i = 0; i < cmbMandoub.Items.Count; i++)
-                {
-                    if (cmbMandoub.Items[i].Value.ToString() == (paidDetails[0].rentLicPay_mandoubID ?? -1).ToString())
+                    loadingAreas = true;
+                    try
                     {
-                        cmbMandoub.SelectedIndex = i;
-                        break;
+                        await PublicClass.bindGovernorateAsync(governorate);
+                        governorate.SelectedIndex = 0;
                     }
-                }
-                rentID = paidDetails[0].rentLicenseID ?? -1;
-                _rentLicencesDetailsID = paidDetails[0].rentLicencesDetailsID;
-
-                lblID.Text = paidDetails[0].rentLicencesDetailsID.ToString();
-                bindRentData(rentID);
-
-                mainbar.lblCount.Text = position + 1 + " / " + totalRow.ToString();
-            }
+                    finally { loadingAreas = false; }
+                });
+            if (IsDisposed) return;
+            if (advanced.Visible) unifiedFilter.Focus();
             else
             {
-                txtrentLicPay_VouNo.Text = "";
-                txtrentLicPay_Amount.Text = "0";
-                cmbMandoub.SelectedIndex = 0;
-                txtrentLicPay_ForDate.Value = DateTime.Today;
-                SetPaymentDate(null);
-
-                txtlicenseNo.Text = "";
-                txtrentLicenseNo.Text = "";
-                txtcommercialName.Text = "";
-                txtCustomerName.Text = "";
-                _rentLicencesDetailsID = -1;
-
-                lblID.Text = "-1";
-
-                mainbar.lblCount.Text = " 0 / 0";
-
+                unifiedFilter.Clear();
+                if (governorate.SelectedIndex > 0) governorate.SelectedIndex = 0;
+                search.Focus();
             }
-        
-
         }
 
-        private void btnFindLicenses_Click(object sender, EventArgs e)
+        private async void GovernorateChanged(object sender, EventArgs e)
         {
-            if (change != "add") return;
+            if (loadingAreas) return;
+            SearchChanged(sender, e);
+            area.Items.Clear();
+            int id;
+            if (governorate.SelectedIndex <= 0 || !int.TryParse(Convert.ToString(governorate.SelectedValue), out id)) return;
+            loadingAreas = true;
             try
             {
-                using (var frm = new frmfindLicences(true, false))
+                await FormLoading.RunAsync(this, async () =>
                 {
-                    frm.isCurrentRentedLicences = true;
-                    frm.ShowDialog();
-                    if (!frm.found) return;
-                    rentID = -1;
-                    _rentLicencesDetailsID = -1;
-                    txtrentLicPay_Amount.Text = "0";
-                    using (var db = new BarakeitAlkheirEntities())
-                    {
-                        var rentals = db.RentLicenses.Where(r => r.companyLicencesID == frm.licID && r.rentLicense_active == true).ToList();
-                        if (rentals.Count != 1) throw new InvalidOperationException("لا يوجد عقد نشط واحد للرخصة. يرجى مراجعة العقود");
-                        rentID = rentals[0].rentLicenseID;
-                    }
-                    bindRentData(rentID);
-                    getLastPayment(rentID);
-                }
+                    await PublicClass.bindGovernorateAreaAsync(area, id);
+                    area.SelectedIndex = 0;
+                });
             }
-            catch (Exception ex) { MessageBox.Show(ex.Message); }
+            finally { loadingAreas = false; }
         }
 
-        private void bindRentData(int rentalId)
+        private void SearchKeyDown(object sender, KeyEventArgs e)
         {
-            using (var db = new BarakeitAlkheirEntities())
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            SearchClick(sender, e);
+        }
+
+        private void SearchClick(object sender, EventArgs e)
+        {
+            SearchPage(0);
+        }
+
+        private async void SearchPage(int page)
+        {
+            if (!btnSearch.Enabled || page < 0) return;
+            var criteria = new PaymentSearch
             {
-                var rental = db.RentLicenses.FirstOrDefault(r => r.rentLicenseID == rentalId);
-                if (rental == null)
+                Term = search.Text.Trim(), Licence = licenceFilter.Text.Trim(), Company = companyFilter.Text.Trim(),
+                Link = linkFilter.Text.Trim(), CivilId = civilFilter.Text.Trim(), Automated = automatedFilter.Text.Trim(),
+                Unified = unifiedFilter.Text.Trim(),
+                Governorate = governorate.SelectedIndex > 0 ? governorate.Text : "",
+                Area = area.SelectedIndex > 0 ? area.Text : ""
+            };
+            ClearContract();
+            if (criteria.IsEmpty)
+            {
+                ShowMessage("أدخل رقمًا أو اسمًا أو اختر المحافظة للبحث", true);
+                search.Focus();
+                return;
+            }
+            await FormLoading.RunAsync(this, async () =>
+            {
+                var matches = await FormLoading.ReadAsync(this, () => PaymentContract.Search(criteria, page));
+                if (matches.Count == 1 && page == 0)
                 {
-                    txtlicenseNo.Text = txtcommercialName.Text = txtrentLicenseNo.Text = txtCustomerName.Text = "";
+                    BindContract(await FormLoading.ReadAsync(this, () => PaymentContract.Load(matches[0].Id)));
+                    if (btnAdd.Enabled && btnAdd.Visible) btnAdd.Focus();
                     return;
                 }
-                var licence = db.CompanyLicences.FirstOrDefault(c => c.companyLicencesID == rental.companyLicencesID);
-                var customer = db.Customers.FirstOrDefault(c => c.customerID == rental.customerID);
-                txtlicenseNo.Text = licence == null ? "" : licence.licenseNo;
-                txtcommercialName.Text = licence == null ? "" : licence.commercialName;
-                txtrentLicenseNo.Text = rental.rentLicenseNo;
-                txtCustomerName.Text = customer == null ? "" : customer.customer_Name;
-                if (change == "")
+                if (matches.Count == 0)
                 {
-                    mainbar.btnEdit.Enabled = rental.rentLicense_active == true;
-                    mainbar.btnDelete.Enabled = rental.rentLicense_active == true;
+                    ShowMessage("لم يتم العثور على عقد نشط" + (canFind ? " · للدفعات السابقة استخدم بحث عن وصل" : ""), true);
+                    search.SelectAll();
+                    search.Focus();
+                    return;
+                }
+                results.BeginUpdate();
+                try
+                {
+                    foreach (var item in matches.Take(PaymentContract.PageSize))
+                    {
+                        int index = results.Rows.Add(item.Licence, item.Number, item.Company, item.Customer, item.Automated, item.Link);
+                        results.Rows[index].Tag = item.Id;
+                    }
+                }
+                finally { results.EndUpdate(); }
+                title.Text = "نتائج البحث";
+                history.Visible = false;
+                results.Visible = btnSelect.Visible = true;
+                resultPage = page;
+                previous.Visible = next.Visible = page > 0 || matches.Count > PaymentContract.PageSize;
+                previous.Enabled = page > 0;
+                next.Enabled = matches.Count > PaymentContract.PageSize;
+                UpdateActions();
+                ShowMessage("صفحة " + (page + 1) + "   ·   اختر العقد بالنقر المزدوج أو بالضغط على Enter");
+                results.CurrentRow = results.Rows[0];
+                results.Focus();
+            });
+        }
+
+        private async void SelectContract(object sender, EventArgs e)
+        {
+            if (!results.Visible || results.CurrentRow == null || !(results.CurrentRow.Tag is int)) return;
+            await RefreshContract((int)results.CurrentRow.Tag);
+            if (!IsDisposed && btnAdd.Enabled && btnAdd.Visible) btnAdd.Focus();
+        }
+
+        private Task RefreshContract(int id, int receiptId = -1, string notice = null)
+        {
+            if (contract == null || contract.Id != id) ClearContract();
+            ShowMessage(notice ?? "");
+            return FormLoading.RunAsync(this, async () =>
+            {
+                var data = await FormLoading.ReadAsync(this, () => PaymentContract.Load(id, id > 0 ? -1 : receiptId));
+                BindContract(data, receiptId);
+                if (notice != null) ShowMessage(notice + "   ·   " + message.Text);
+            });
+        }
+
+        private void BindContract(PaymentContract data, int selectedId = -1)
+        {
+            ClearContract();
+            contract = data;
+            txtlicenseNo.Text = data.Licence ?? "—";
+            txtrentLicenseNo.Text = data.Number ?? "—";
+            txtcommercialName.Text = data.Company ?? "—";
+            txtCustomerName.Text = data.Customer ?? "—";
+            GridViewRowInfo target = null;
+            history.BeginUpdate();
+            try
+            {
+                foreach (var d in data.Details)
+                {
+                    bool paid = d.rd_isPaid == true;
+                    string status = paid ? "✓  مدفوع" : d == data.Next ? "القسط التالي" : d.rd_isPaid == false ? "غير مدفوع" : "غير محدد";
+                    int index = history.Rows.Add(PaymentContract.Month(d.rd_fromDate), PaymentContract.Amount(d.rd_amount),
+                        status, paid ? d.rentLicPay_VouNo : "—", paid && d.rentLicPay_PaymentDate.HasValue
+                            ? AppDateFormat.Format(d.rentLicPay_PaymentDate.Value) : "—");
+                    var row = history.Rows[index];
+                    row.Tag = d;
+                    if (selectedId == d.rentLicencesDetailsID || (selectedId < 0 && d == data.Next)) target = row;
                 }
             }
+            finally { history.EndUpdate(); }
+            if (target != null)
+            {
+                history.CurrentRow = target;
+                history.TableElement.ScrollToRow(target);
+            }
+            UpdateActions();
+            ShowMessage(data.BlockReason ?? "القسط التالي   ·   " + PaymentContract.Month(data.Next.rd_fromDate) + "   ·   " + PaymentContract.Amount(data.Next.rd_amount));
         }
 
-        private void getLastPayment(int rentalId)
+        private void FormatHistory(object sender, CellFormattingEventArgs e)
         {
-            _rentLicencesDetailsID = -1;
-            txtrentLicPay_Amount.Text = "0";
-            txtrentLicPay_ForDate.Value = DateTime.Today;
-            using (var db = new BarakeitAlkheirEntities())
+            var cell = e.CellElement;
+            var detail = cell.RowInfo.Tag as RentLicensesDetail;
+            bool next = detail != null && contract != null && detail == contract.Next;
+            bool paid = detail != null && detail.rd_isPaid == true && cell.ColumnInfo.Name == "status";
+            cell.DrawFill = true;
+            cell.BorderColor = next ? Color.FromArgb(166, 223, 210) : Border;
+            cell.BorderGradientStyle = Telerik.WinControls.GradientStyles.Solid;
+            cell.GradientStyle = Telerik.WinControls.GradientStyles.Solid;
+            cell.BackColor = next ? Mint : cell.RowInfo.IsCurrent ? Color.FromArgb(225, 236, 251) : Color.White;
+            cell.ForeColor = next ? Teal : paid ? Color.FromArgb(16, 116, 63) : Ink;
+            cell.Font = next || paid ? Bold : Body;
+        }
+
+        private async void btnFind_Click(object sender, EventArgs e)
+        {
+            if (!canFind) return;
+            using (var picker = new frmfindLicencesPayment())
             {
-                var detail = db.RentLicensesDetails.Where(d => d.rentLicenseID == rentalId && d.rd_isPaid == false)
-                    .OrderBy(d => d.rd_fromDate).ThenBy(d => d.rd_mNo).ThenBy(d => d.rentLicencesDetailsID).FirstOrDefault();
-                if (detail == null) return;
-                if (!detail.rd_fromDate.HasValue || !detail.rd_amount.HasValue)
-                    throw new InvalidOperationException("بيانات القسط غير مكتملة. يرجى مراجعتها");
-                _rentLicencesDetailsID = detail.rentLicencesDetailsID;
-                txtrentLicPay_Amount.Text = detail.rd_amount.Value.ToString();
-                txtrentLicPay_ForDate.Value = LicenseRentalRules.BillingDate(detail.rd_fromDate.Value);
+                picker.ShowDialog(this);
+                if (!picker.found) return;
+                ResetFilters();
+                await RefreshContract(-1, picker.licID);
             }
         }
 
+        private void btnAdd_Click(object sender, EventArgs e)
+        {
+            if (canAdd && contract != null && contract.Next != null) OpenPayment(contract.Next, true);
+        }
 
+        private void btnEdit_Click(object sender, EventArgs e)
+        {
+            if (canEdit && contract != null && contract.Active && Selected != null && Selected.rd_isPaid == true)
+                OpenPayment(Selected, false);
+        }
+
+        private async void OpenPayment(RentLicensesDetail detail, bool adding)
+        {
+            int id = contract.Id;
+            using (var dialog = new PaymentDialog(contract, detail, adding, lastCollector))
+            {
+                var result = dialog.ShowDialog(this);
+                if (result == DialogResult.Abort) { await RefreshContract(id); return; }
+                if (result != DialogResult.OK) return;
+                if (adding) lastCollector = dialog.CollectorId;
+                await RefreshContract(id, detail.rentLicencesDetailsID, "تم حفظ الدفعة بنجاح");
+                if (adding && !IsDisposed && btnAdd.Enabled && btnAdd.Visible) btnAdd.Focus();
+            }
+        }
+
+        private async void btnDelete_Click(object sender, EventArgs e)
+        {
+            var detail = Selected;
+            if (!canDelete || contract == null || !contract.Active || detail == null || detail.rd_isPaid != true) return;
+            if (MessageBox.Show(this, "حذف الوصل " + detail.rentLicPay_VouNo + " لشهر " + PaymentContract.Month(detail.rd_fromDate) +
+                " وإعادة القسط إلى غير مدفوع؟", "حذف الوصل", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            int id = contract.Id;
+            try
+            {
+                new LicenseRentalWorkflow().DeletePayment(detail.rentLicencesDetailsID, id, detail.payment_edited_Date);
+                await RefreshContract(id, -1, "تم حذف الوصل");
+            }
+            catch (RentalChangedException ex) { MessageBox.Show(this, ex.Message); await RefreshContract(id); }
+            catch (Exception ex) { ShowMessage(ex.Message, true); }
+        }
     }
 }

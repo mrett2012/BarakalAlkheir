@@ -81,6 +81,17 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                 detail.payment_addedBy.HasValue || detail.payment_editedBy.HasValue || detail.legacyPaymentID.HasValue;
         }
 
+        internal static void ValidatePaymentDetails(IEnumerable<RentLicensesDetail> details)
+        {
+            foreach (var detail in details)
+            {
+                if (!detail.rd_isPaid.HasValue ||
+                    (detail.rd_isPaid == false && (!detail.rd_fromDate.HasValue || !detail.rd_toDate.HasValue ||
+                        LicenseRentalRules.Amount(detail.rd_amount) < 0 || HasReceiptData(detail))))
+                    throw new InvalidOperationException("توجد بيانات غير متطابقة في العقد أو الأقساط أو المدفوعات. يجب مراجعتها قبل التعديل");
+            }
+        }
+
         private static Ledger LoadLedger(BarakeitAlkheirEntities db, int rentalId, bool paymentScope = false)
         {
             var rental = db.RentLicenses.FirstOrDefault(r => r.rentLicenseID == rentalId);
@@ -93,13 +104,7 @@ IF @result < 0 RAISERROR(N'تعذر حجز العقد للتعديل. يرجى �
                 // A payment changes one instalment. Irregular paid history (duplicate, missing or out-of-order
                 // historical months, header count drift) must not block collecting the unpaid instalments, so only
                 // the paid state of every row and the unpaid rows that decide the next due month are validated.
-                foreach (var detail in details)
-                {
-                    if (!detail.rd_isPaid.HasValue ||
-                        (detail.rd_isPaid == false && (!detail.rd_fromDate.HasValue || !detail.rd_toDate.HasValue ||
-                            LicenseRentalRules.Amount(detail.rd_amount) < 0 || HasReceiptData(detail))))
-                        throw new InvalidOperationException(error);
-                }
+                ValidatePaymentDetails(details);
                 return new Ledger { Rental = rental, Details = details };
             }
             if (!rental.rentLicense_from.HasValue || !rental.rentLicense_noOfMonths.HasValue ||

@@ -967,6 +967,14 @@
     <Compile Include="Lic\LicenseRentalRules.cs" />
     <Compile Include="Lic\LicenseRentalReports.cs" />
     <Compile Include="Lic\LicenseRentalWorkflow.cs" />
+    <Compile Include="Lic\LicensePaymentLookup.cs" />
+    <Compile Include="Lic\PaymentLayout.cs" />
+    <Compile Include="Lic\PaymentDialog.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Lic\PaymentDialog.Designer.cs">
+      <DependentUpon>PaymentDialog.cs</DependentUpon>
+    </Compile>
     <Compile Include="Lic\frmRentALicense.cs">
       <SubType>Form</SubType>
     </Compile>

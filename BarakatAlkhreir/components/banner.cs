@@ -111,7 +111,7 @@ namespace BarakalAlkheir.components
             ApplySecurityEvents(ReadSecurity(screenName));
         }
 
-        private static List<string> ReadSecurity(string _form_IDName)
+        internal static List<string> ReadSecurity(string _form_IDName)
         {
             using (BarakeitAlkheirEntities db = new BarakeitAlkheirEntities())
             {

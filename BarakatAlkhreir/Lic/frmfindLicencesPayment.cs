@@ -1,150 +1,98 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Data;
-using System.Drawing;
-using System.Text;
-using System.Windows.Forms;
-using Telerik.WinControls;
 using System.Linq;
 using BarakalAlkheir.Model;
-using System.Collections;
+using BarakalAlkheir.components;
+using Telerik.WinControls.UI;
 
 namespace BarakalAlkheir.Lic
 {
-    public partial class frmfindLicencesPayment : Telerik.WinControls.UI.RadForm
+    public partial class frmfindLicencesPayment : RadForm
     {
         public bool found = false;
         public int licID = -1;
         public string licNO = "";
         public string licName = "";
+        private const int PageSize = 100;
+        private int currentPage;
 
         public frmfindLicencesPayment()
         {
             InitializeComponent();
+            ResetResults();
         }
 
         private void frmfindLicences_Load(object sender, EventArgs e)
         {
-            BarakalAlkheir.components.FormLoading.Attach(this, this.frmfindLicences_LoadData);
+            txtVoucherNo.Select();
         }
 
-        private void frmfindLicences_LoadData(object sender, EventArgs e)
+        private void ResetResults()
         {
-            try
-            {
-                //getData(txtVoucherNo.Text, txtlicenseNo.Text, txtlicenseLinkCode.Text, txtcommercialName.Text);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.Message);
-            }
+            GView.Rows.Clear();
+            status.Text = "أدخل بيانات البحث ثم اضغط Enter";
+            btnOK.Enabled = next.Enabled = previous.Enabled = false;
         }
 
-
-        private void getData(string _voucher, string _linO, string _LNo, string _Cname)
+        private async void SearchPage(int page)
         {
-            bool filterByVoucher = !string.IsNullOrEmpty(_voucher);
-            using (BarakeitAlkheirEntities db = new BarakeitAlkheirEntities())
+            string voucher = txtVoucherNo.Text.Trim(), licence = txtlicenseNo.Text.Trim();
+            string code = txtlicenseLinkCode.Text.Trim(), company = txtcommercialName.Text.Trim();
+            string automated = txtlicenseAutomatedNumber.Text.Trim();
+            ResetResults();
+            if (page < 0 || (voucher.Length + licence.Length + code.Length + company.Length + automated.Length == 0)) return;
+            await FormLoading.RunAsync(this, async () =>
             {
-                var val = (from c in db.RentLicensesDetails.Where(d => d.rd_isPaid == true)
-                           join cc in db.RentLicenses on c.rentLicenseID equals cc.rentLicenseID
-                           join ccc in db.CompanyLicences on cc.companyLicencesID equals ccc.companyLicencesID
-                           where (!filterByVoucher || c.rentLicPay_VouNo.Contains(_voucher)) &&
-                           ccc.commercialName.Contains(_Cname) &&
-                           ccc.licenseLinkCode.Contains(_LNo) &&
-                           ccc.licenseNo.Contains(_linO)
-                           orderby c.rd_fromDate
-                           select new
-                           {
-                               c.rentLicencesDetailsID,
-                               c.rd_amount,
-                               c.rentLicPay_VouNo,
-                               rd_fromDate = c.rd_fromDate,
-                               ccc.licenseNo,
-                               ccc.licenseLinkCode,
-                               ccc.commercialName
-
-                           }).ToList();
-
-                GView.Rows.Clear();
-                foreach (var item in val)
+                var rows = await FormLoading.ReadAsync(this, () =>
                 {
-                    int r = GView.Rows.Count;
-                    GView.Rows.Add(1);
-                    GView.Rows[r].Cells[0].Value = item.rentLicencesDetailsID.ToString();
-                    GView.Rows[r].Cells[1].Value = item.rentLicPay_VouNo;
-                    GView.Rows[r].Cells[2].Value = item.licenseLinkCode;
-                    GView.Rows[r].Cells[3].Value = item.licenseNo;
-                    GView.Rows[r].Cells[4].Value = item.rd_fromDate.HasValue ? LicenseRentalRules.FormatDate(LicenseRentalRules.BillingDate(item.rd_fromDate.Value)) : "";
-                    
-                    GView.Rows[r].Cells[5].Value = item.rd_amount.Value.ToString();
-                    GView.Rows[r].Cells[6].Value = item.commercialName;
-                    
+                    using (var db = new BarakeitAlkheirEntities())
+                    {
+                        var query = db.RentLicensesDetails.Where(d => d.rd_isPaid == true);
+                        if (voucher.Length > 0) query = query.Where(d => d.rentLicPay_VouNo.Contains(voucher));
+                        if (licence.Length > 0) query = query.Where(d => d.RentLicens.CompanyLicence.licenseNo.Contains(licence));
+                        if (code.Length > 0) query = query.Where(d => d.RentLicens.CompanyLicence.licenseLinkCode.Contains(code));
+                        if (company.Length > 0) query = query.Where(d => d.RentLicens.CompanyLicence.commercialName.Contains(company));
+                        if (automated.Length > 0) query = query.Where(d => d.RentLicens.CompanyLicence.licenseAutomatedNumber.Contains(automated));
+                        return query.OrderByDescending(d => d.rentLicPay_PaymentDate).ThenByDescending(d => d.rentLicencesDetailsID)
+                            .Skip(page * PageSize).Take(PageSize + 1).Select(d => new
+                            {
+                                d.rentLicencesDetailsID, d.rd_amount, d.rentLicPay_VouNo, d.rd_fromDate, d.rentLicPay_PaymentDate,
+                                d.RentLicens.CompanyLicence.licenseNo, d.RentLicens.CompanyLicence.licenseLinkCode,
+                                d.RentLicens.CompanyLicence.commercialName
+                            }).ToList();
+                    }
+                });
+                GView.BeginUpdate();
+                try
+                {
+                    foreach (var item in rows.Take(PageSize))
+                    {
+                        int index = GView.Rows.Add(item.rentLicPay_VouNo, item.licenseNo, item.licenseLinkCode,
+                            item.commercialName, PaymentContract.Month(item.rd_fromDate),
+                            item.rentLicPay_PaymentDate.HasValue ? AppDateFormat.Format(item.rentLicPay_PaymentDate.Value) : "—",
+                            PaymentContract.Amount(item.rd_amount));
+                        GView.Rows[index].Tag = item.rentLicencesDetailsID;
+                    }
                 }
-
-            }// end of using
+                finally { GView.EndUpdate(); }
+                currentPage = page;
+                previous.Enabled = page > 0;
+                next.Enabled = rows.Count > PageSize;
+                status.Text = rows.Count == 0 ? "لا توجد نتائج" : "صفحة " + (page + 1);
+                btnOK.Enabled = rows.Count > 0;
+                if (btnOK.Enabled)
+                {
+                    GView.CurrentRow = GView.Rows[0];
+                    GView.Focus();
+                }
+            });
         }
 
-        private void txtlicenseNo_TextChanged(object sender, EventArgs e)
+        private void SelectReceipt()
         {
-           //getData(txtVoucherNo.Text,txtlicenseNo.Text,txtlicenseLinkCode.Text,txtcommercialName.Text);
-        }
-
-        private void txtcommercialName_TextChanged(object sender, EventArgs e)
-        {
-            //getData(txtVoucherNo.Text, txtlicenseNo.Text, txtlicenseLinkCode.Text, txtcommercialName.Text);
-        }
-
-        private void GView_KeyDown(object sender, KeyEventArgs e)
-        {
-            if (e.KeyValue == 13)
-            {
-                licID = int.Parse(GView.CurrentRow.Cells[0].Value.ToString());
-                found = true;
-                Close();
-            }
-        }
-
-        private void btnOK_Click(object sender, EventArgs e)
-        {
-            if (GView.SelectedRows.Count > 0)
-            {
-                licID = int.Parse(GView.CurrentRow.Cells[0].Value.ToString());
-                found = true;
-                Close();
-            }
-        }
-
-        private void btnCancel_Click(object sender, EventArgs e)
-        {
+            if (!btnOK.Enabled || GView.CurrentRow == null || !(GView.CurrentRow.Tag is int)) return;
+            licID = (int)GView.CurrentRow.Tag;
+            found = true;
             Close();
         }
-
-        private void txtlicenseLinkCode_TextChanged(object sender, EventArgs e)
-        {
-
-            //getData(txtVoucherNo.Text, txtlicenseNo.Text, txtlicenseLinkCode.Text, txtcommercialName.Text);
-        }
-
-        private void txtVoucherNo_TextChanged(object sender, EventArgs e)
-        {
-           // getData(txtVoucherNo.Text, txtlicenseNo.Text, txtlicenseLinkCode.Text, txtcommercialName.Text);
-            
-        }
-
-        private void button1_Click(object sender, EventArgs e)
-        {
-            if (txtVoucherNo.Text.Length>1 ||
-                txtlicenseNo.Text.Length > 1 ||
-                txtlicenseLinkCode.Text.Length > 1 ||
-                txtcommercialName.Text.Length > 1)
-            getData(txtVoucherNo.Text, txtlicenseNo.Text, txtlicenseLinkCode.Text, txtcommercialName.Text);
-        }
-
-
-
-
-
     }
 }

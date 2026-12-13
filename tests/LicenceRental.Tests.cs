@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Data;
 using System.Data.SqlClient;
 using System.Globalization;
@@ -91,9 +91,11 @@ internal static class LicenceRentalTests
                 Check(LicenseRentalRules.FormatDate(new DateTime(2026, 4, 5)) == "05/04/2026", "unambiguous day/month order " + name);
                 Check(LicenseRentalRules.FormatDate(new DateTime(2026, 9, 16)) == "16/09/2026", "Gregorian date and literal slash " + name);
                 Check(LicenseRentalRules.FormatDate(new DateTime(2024, 2, 29)) == "29/02/2024", "leap date display " + name);
-                foreach (Type type in new[] { typeof(frmRentALicense), typeof(frmRentLicensePayment), typeof(frmChangeRentingAmount),
+                foreach (Type type in new[] { typeof(frmRentALicense), typeof(frmRentLicensePayment), typeof(PaymentDialog), typeof(frmChangeRentingAmount),
                     typeof(frmPaymentReport), typeof(frmLicenseMainPage), typeof(frmRentingPaymentDetails) })
-                using (var form = (System.Windows.Forms.Form)Activator.CreateInstance(type))
+                using (var form = type == typeof(PaymentDialog)
+                    ? new PaymentDialog(new PaymentContract(), new RentLicensesDetail(), true, -1)
+                    : (System.Windows.Forms.Form)Activator.CreateInstance(type))
                 {
                     foreach (FieldInfo field in type.GetFields(BindingFlags.Instance | BindingFlags.NonPublic))
                     {
@@ -198,7 +200,7 @@ internal static class LicenceRentalTests
         Check(Receipt(historicalReceipt).payment_addedBy == 1, "receipt audit user retained separately from schedule audit");
         workflow.CloseRental(rental);
         Reject(() => workflow.DeletePayment(historicalReceipt, rental, Receipt(historicalReceipt).payment_edited_Date), "closed rental is financially read-only");
-        int replacement = workflow.SaveRental(-1, 1, 1, "REPLACEMENT", new DateTime(2025, 5, 1), 1, 1, 200m, null);
+        int replacement = workflow.SaveRental(-1, 1, 1, "REPLACEMENT", new DateTime(2025, 5, 1), 2, 1, 200m, null);
         Check(replacement != rental, "licence can be re-rented after closure");
         Reject(() => workflow.SavePayment(historicalReceipt, replacement, first.rentLicencesDetailsID, 100m, "MOVE", DateTime.Today, 1, null), "receipt cannot move to replacement");
         int other = workflow.SaveRental(-1, 2, 1, "OTHER", new DateTime(2025, 5, 1), 1, 1, 200m, null);
@@ -540,6 +542,10 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
         form.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
         form.Location = new System.Drawing.Point(-20000, -20000);
         form.Show();
+        WaitForLoad(form);
+    }
+    private static void WaitForLoad(System.Windows.Forms.Form form)
+    {
         var timeout = System.Diagnostics.Stopwatch.StartNew();
         do {
             System.Windows.Forms.Application.DoEvents();
@@ -601,40 +607,176 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
     }
     public bool Run(int receiptId, int rentalId, string output)
     {
-        RegisterTelerikLicense();
-        MainClass.userID = 1; MainClass.userGroupID = 1; MainClass.isSuperUser = true;
-        System.Windows.Forms.Application.EnableVisualStyles();
+        return RunOnUiThread(() => RunForms(receiptId, rentalId, output));
+    }
+
+    private static bool RunOnUiThread(Func<bool> checks)
+    {
+        // Each AppDomain needs its own STA loop. DoEvents alone uninstalls the
+        // synchronization context and ExitThread posts WM_QUIT to the calling thread.
+        bool passed = false;
+        Exception failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                System.Windows.Forms.Control.CheckForIllegalCrossThreadCalls = true;
+                RegisterTelerikLicense();
+                MainClass.userID = 1; MainClass.userGroupID = 1; MainClass.isSuperUser = true;
+                System.Windows.Forms.Application.EnableVisualStyles();
+                EventHandler run = null;
+                run = (s, e) =>
+                {
+                    System.Windows.Forms.Application.Idle -= run;
+                    try { passed = checks(); }
+                    catch (Exception ex) { failure = ex; }
+                    finally { System.Windows.Forms.Application.ExitThread(); }
+                };
+                System.Windows.Forms.Application.Idle += run;
+                System.Windows.Forms.Application.Run();
+            }
+            catch (Exception ex) { failure = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (failure != null) throw new Exception("Payment form checks failed.", failure);
+        return passed;
+    }
+
+    private static bool RunForms(int receiptId, int rentalId, string output)
+    {
         PickerChecks();
         PaymentSearchChecks(receiptId);
         using (var form = new frmRentLicensePayment()) {
             ShowOffscreen(form);
-            PublicClass.bindMandoub((Telerik.WinControls.UI.RadDropDownList)Field(form, "cmbMandoub"));
-            Call(form, "getTotalRow", Type.EmptyTypes);
-            Call(form, "getData", new[] { typeof(int) }, receiptId);
-            Call(form, "bindData", Type.EmptyTypes);
-            if ((int)Field(form, "rentID") != rentalId || ((System.Windows.Forms.Control)Field(form, "txtrentLicenseNo")).Text != "ORIGINAL") return false;
-            var boundDetails = (System.Collections.Generic.List<RentLicensesDetail>)Field(form, "paidDetails");
-            var originalDate = boundDetails[0].rentLicPay_PaymentDate;
-            boundDetails[0].rentLicPay_PaymentDate = null;
-            Call(form, "bindData", Type.EmptyTypes);
-            var paymentDate = (System.Windows.Forms.DateTimePicker)Field(form, "txtrentLicPay_PaymentDate");
-            if (paymentDate.Checked || !string.IsNullOrWhiteSpace(paymentDate.Text))
-                throw new Exception("Unknown payment date must display blank, without a today fallback.");
-            boundDetails[0].rentLicPay_PaymentDate = originalDate;
-            Call(form, "bindData", Type.EmptyTypes);
-            if (!paymentDate.Checked || paymentDate.Value != originalDate || paymentDate.CustomFormat != AppDateFormat.PickerFormat)
-                throw new Exception("Known payment date must be retained.");
-            var toolbar = (BarakalAlkheir.components.banner)Field(form, "mainbar");
-            if (toolbar.btnEdit.Enabled || toolbar.btnDelete.Enabled) return false;
-            using (var image = new System.Drawing.Bitmap(form.Width, form.Height)) {
-                form.DrawToBitmap(image, new System.Drawing.Rectangle(0, 0, image.Width, image.Height));
-                image.Save(Path.Combine(output, "receipt-form.png"));
+            var history = (Telerik.WinControls.UI.RadGridView)Field(form, "history");
+            var add = (System.Windows.Forms.Button)Field(form, "btnAdd");
+            var edit = (System.Windows.Forms.Button)Field(form, "btnEdit");
+            var delete = (System.Windows.Forms.Button)Field(form, "btnDelete");
+            if (history.Rows.Count != 0 || add.Enabled) throw new Exception("Payment screen must start empty.");
+            var closed = PaymentContract.Load(-1, receiptId);
+            Call(form, "BindContract", new[] { typeof(PaymentContract), typeof(int) }, closed, receiptId);
+            if (closed.Id != rentalId || ((System.Windows.Forms.Control)Field(form, "txtrentLicenseNo")).Text != "ORIGINAL" ||
+                add.Enabled || edit.Enabled || delete.Enabled) throw new Exception("Closed contract was replaced or editable.");
+            var collectorLabel = (System.Windows.Forms.Label)Field(form, "collector");
+            if (!collectorLabel.Visible || !collectorLabel.Text.Contains("Test collector") || collectorLabel.Width < 80)
+                throw new Exception("Collector missing from historical receipt.");
+            var old = closed.Details.Single(d => d.rentLicencesDetailsID == receiptId);
+            old.rentLicPay_PaymentDate = null;
+            using (var popup = new PaymentDialog(closed, old, false, -1))
+            {
+                var date = (System.Windows.Forms.DateTimePicker)Field(popup, "txtrentLicPay_PaymentDate");
+                if (date.Checked || !string.IsNullOrWhiteSpace(date.Text)) throw new Exception("Unknown receipt date must remain blank.");
             }
-            Click(form, "btnAdd_Click");
-            if (!paymentDate.Checked || paymentDate.Value.Date != DateTime.Today) throw new Exception("New payments must still default to today's date.");
-            if ((int)Field(form, "rentID") != -1 || (int)Field(form, "_rentLicencesDetailsID") != -1) return false;
-            Click(form, "btnCancel_Click");
-            if ((int)Field(form, "rentID") != rentalId || toolbar.btnEdit.Enabled) return false;
+            var search = (System.Windows.Forms.Control)Field(form, "search");
+            var licenceFilter = (System.Windows.Forms.Control)Field(form, "licenceFilter");
+            licenceFilter.Text = "TEST-1";
+            search.Text = "TEST-1";
+            Click(form, "SearchClick");
+            WaitForLoad(form);
+            var active = (PaymentContract)Field(form, "contract");
+            if (active == null || active.Number != "REPLACEMENT" || active.Next == null || !add.Enabled ||
+                history.CurrentRow.Tag != active.Next) throw new Exception("Active contract/next installment selection failed.");
+            var detail = active.Next;
+            Call(form, "SetPermissions", new[] { typeof(System.Collections.Generic.List<string>), typeof(bool) },
+                new System.Collections.Generic.List<string> { "view" }, false);
+            if (add.Visible || edit.Visible || delete.Visible) throw new Exception("Read-only role exposed writes.");
+            Call(form, "SetPermissions", new[] { typeof(System.Collections.Generic.List<string>), typeof(bool) },
+                new System.Collections.Generic.List<string>(), true);
+            DrivePaymentDialog(add, popup =>
+            {
+                var date = (System.Windows.Forms.DateTimePicker)Field(popup, "txtrentLicPay_PaymentDate");
+                if (!date.Checked || date.Value.Date != DateTime.Today) throw new Exception("New receipt must default to today.");
+                var save = (System.Windows.Forms.Button)Field(popup, "save");
+                save.PerformClick();
+                if (popup.DialogResult != System.Windows.Forms.DialogResult.None ||
+                    ((System.Windows.Forms.Control)Field(popup, "validation")).Text.Length == 0) throw new Exception("Missing collector accepted.");
+                ((Telerik.WinControls.UI.RadDropDownList)Field(popup, "cmbMandoub")).SelectedIndex = 1;
+                ((System.Windows.Forms.Control)Field(popup, "txtrentLicPay_VouNo")).Text = "TEST-10426";
+                date.Value = new DateTime(2025, 6, 2);
+                save.PerformClick();
+                if (popup.DialogResult != System.Windows.Forms.DialogResult.OK || popup.CollectorId != 1)
+                    throw new Exception("Payment save failed.");
+            });
+            WaitForLoad(form);
+            try
+            {
+                var saved = (PaymentContract)Field(form, "contract");
+                if (saved == null || saved.Id != active.Id || search.Text != "TEST-1" || licenceFilter.Text != "TEST-1" || history.Rows.Count != 2 ||
+                    ((RentLicensesDetail)history.CurrentRow.Tag).rentLicencesDetailsID != detail.rentLicencesDetailsID ||
+                    !Convert.ToString(history.CurrentRow.Cells["status"].Value).Contains("مدفوع") ||
+                    Convert.ToString(history.CurrentRow.Cells["voucher"].Value) != "TEST-10426" ||
+                    saved.Next == null || history.Rows[1].Tag != saved.Next ||
+                    Convert.ToString(history.Rows[1].Cells["status"].Value) != "القسط التالي" ||
+                    !add.Enabled || !edit.Enabled || !delete.Enabled)
+                    throw new Exception("Saved receipt and next installment must remain visible on the same contract.");
+                Screenshot(form, output, "receipt-after-first.png");
+                DrivePaymentDialog(edit, popup =>
+                {
+                    var date = (System.Windows.Forms.DateTimePicker)Field(popup, "txtrentLicPay_PaymentDate");
+                    if (date.Value.Date != new DateTime(2025, 6, 2) || date.CustomFormat != AppDateFormat.PickerFormat)
+                        throw new Exception("Receipt date did not survive edit.");
+                    ((System.Windows.Forms.Control)Field(popup, "txtrentLicPay_VouNo")).Text = "EDITED";
+                    ((System.Windows.Forms.Button)Field(popup, "save")).PerformClick();
+                });
+                WaitForLoad(form);
+                if (PaymentContract.Load(active.Id).Details.First().rentLicPay_VouNo != "EDITED" ||
+                    Convert.ToString(history.CurrentRow.Cells["voucher"].Value) != "EDITED") throw new Exception("Edit failed.");
+                DrivePaymentDialog(add, popup =>
+                {
+                    var voucher = (System.Windows.Forms.Control)Field(popup, "txtrentLicPay_VouNo");
+                    if (voucher.Text != "" || ((Telerik.WinControls.UI.RadDropDownList)Field(popup, "cmbMandoub")).SelectedIndex != 1 ||
+                        ((RentLicensesDetail)Field(popup, "detail")).rentLicencesDetailsID != saved.Next.rentLicencesDetailsID)
+                        throw new Exception("Second payment must target the next installment with a fresh receipt.");
+                    voucher.Text = "TEST-10427";
+                    ((System.Windows.Forms.Button)Field(popup, "save")).PerformClick();
+                });
+                WaitForLoad(form);
+                var complete = (PaymentContract)Field(form, "contract");
+                if (complete == null || complete.Id != active.Id || complete.Next != null || add.Enabled ||
+                    complete.Details.Any(d => d.rd_isPaid != true) || search.Text != "TEST-1" || licenceFilter.Text != "TEST-1" ||
+                    Convert.ToString(history.Rows[0].Cells["voucher"].Value) != "EDITED" ||
+                    Convert.ToString(history.CurrentRow.Cells["voucher"].Value) != "TEST-10427")
+                    throw new Exception("Second payment failed to refresh the same contract.");
+                Console.WriteLine("PASS: two payments on the same contract, saved row selection and fully paid state.");
+            }
+            finally
+            {
+                foreach (var paid in PaymentContract.Load(active.Id).Details.Where(d => d.rd_isPaid == true))
+                    new LicenseRentalWorkflow().DeletePayment(paid.rentLicencesDetailsID, active.Id, paid.payment_edited_Date);
+            }
+            if (PaymentContract.Load(active.Id).Next == null) throw new Exception("Deletion did not reopen installment.");
+
+            // Render representative Arabic data without writing the display fixture to the database.
+            active.Company = "شركة الأفق للتجارة العامة والمقاولات";
+            active.Customer = "سالم أحمد";
+            active.Number = "1038";
+            active.Licence = "82415";
+            active.Details = Enumerable.Range(0, 8).Select(i => new RentLicensesDetail {
+                rentLicencesDetailsID = 100 + i, rd_amount = 75, rd_fromDate = new DateTime(2026, 6, 1).AddMonths(i),
+                rd_isPaid = i < 6, rentLicPay_VouNo = i < 6 ? (10390 + i).ToString() : null,
+                rentLicPay_PaymentDate = i < 6 ? (DateTime?)new DateTime(2026, 6, 10).AddMonths(i) : null }).ToList();
+            active.Next = active.Details[6];
+            search.Text = "";
+            licenceFilter.Text = "82415";
+            Call(form, "BindContract", new[] { typeof(PaymentContract), typeof(int) }, active, -1);
+            Screenshot(form, output, "receipt-form.png");
+            form.Size = form.MinimumSize;
+            Screenshot(form, output, "receipt-small.png");
+            history.CurrentRow = history.Rows[0];
+            if (active.Next != active.Details[6] || !edit.Visible) throw new Exception("Reviewing a row changed the due installment.");
+            DrivePaymentDialog(add, popup =>
+            {
+                var date = (System.Windows.Forms.DateTimePicker)Field(popup, "txtrentLicPay_PaymentDate");
+                if (date.Value.Date != DateTime.Today || ((Telerik.WinControls.UI.RadDropDownList)Field(popup, "cmbMandoub")).SelectedIndex != 1)
+                    throw new Exception("Next payment defaults failed.");
+                ((System.Windows.Forms.Control)Field(popup, "txtrentLicPay_VouNo")).Text = "10426";
+                Screenshot(popup, output, "receipt-popup.png");
+                ((System.Windows.Forms.Button)popup.CancelButton).PerformClick();
+                if (popup.DialogResult != System.Windows.Forms.DialogResult.Cancel) throw new Exception("Popup cancel failed.");
+            });
+            CheckContractSearch(form, output);
         }
         using (var form = new frmRentALicense()) {
             ShowOffscreen(form);
@@ -642,8 +784,8 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
             Click(form, "btnEdit_Click1");
             if (((System.Windows.Forms.Control)Field(form, "txtDateFrom1")).Enabled ||
                 !((Telerik.WinControls.UI.RadTextBox)Field(form, "txtRentalAmount1")).ReadOnly) return false;
-            ((System.Windows.Forms.NumericUpDown)Field(form, "txtNoOfmonths")).Value = 2;
-            if (((System.Windows.Forms.Control)Field(form, "txtDamanAmount1")).Text != "400") return false;
+            ((System.Windows.Forms.NumericUpDown)Field(form, "txtNoOfmonths")).Value = 3;
+            if (((System.Windows.Forms.Control)Field(form, "txtDamanAmount1")).Text != "600") return false;
             Click(form, "btnCancel_Click1");
             Click(form, "btnAdd_Click1");
             ((System.Windows.Forms.NumericUpDown)Field(form, "txtNoOfmonths")).Value = 2;
@@ -690,8 +832,11 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
 
     public bool CalendarPreview(int rentalId)
     {
-        RegisterTelerikLicense();
-        MainClass.userID = 1; MainClass.userGroupID = 1; MainClass.isSuperUser = true;
+        return RunOnUiThread(() => CheckCalendarPreview(rentalId));
+    }
+
+    private static bool CheckCalendarPreview(int rentalId)
+    {
         using (var form = new frmRentALicense())
         {
             ShowOffscreen(form);
@@ -713,6 +858,123 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
         return true;
     }
 
+    private static void CheckContractSearch(frmRentLicensePayment form, string output)
+    {
+        using (var db = new BarakeitAlkheirEntities())
+        {
+            var batch = Enumerable.Range(1, 101).Select(i => new RentLicens
+            {
+                customerID = 1, rentLicenseNo = "BATCH-" + i, rentLicense_active = true,
+                CompanyLicence = new CompanyLicence
+                {
+                    licenseNo = "NUMBER-" + i, commercialName = "Company-" + i, isActive = true, isMainLicences = false,
+                    licenseAutomatedNumber = "AUTO-" + i, licenseLinkCode = "LINK-" + i,
+                    licenseUniqueNo = "UNIQUE-" + i, licensecivilID = "CIVIL-" + i,
+                    Mohafaza = "Province", Mantaqa = "Area-" + i
+                }
+            }).ToList();
+            db.RentLicenses.AddRange(batch);
+            db.SaveChanges();
+            try
+            {
+                foreach (string term in new[] { "NUMBER-101", "Company-101", "AUTO-101", "LINK-101", "UNIQUE-101", "CIVIL-101", "BATCH-101", "Test customer" })
+                    if (PaymentContract.Search(new PaymentSearch { Term = term, Governorate = "Province", Area = "Area-101" }).Single().Id != batch.Last().rentLicenseID ||
+                        PaymentContract.Search(new PaymentSearch { Term = term, Governorate = "Missing" }).Count != 0)
+                        throw new Exception("Contract search failed for " + term);
+                var search = (System.Windows.Forms.Control)Field(form, "search");
+                var results = (Telerik.WinControls.UI.RadGridView)Field(form, "results");
+                var clear = (System.Windows.Forms.Button)Field(form, "clearFilters");
+                clear.PerformClick();
+                foreach (var filter in new[] { "licenceFilter", "companyFilter", "linkFilter", "civilFilter", "automatedFilter" })
+                {
+                    var input = (System.Windows.Forms.Control)Field(form, filter);
+                    if (!input.Visible || input.Width < 75 || input.Height < 22) throw new Exception("Missing visible filter: " + filter);
+                    input.Text = " 101 ";
+                    Click(form, "SearchClick");
+                    WaitForLoad(form);
+                    var match = (PaymentContract)Field(form, "contract");
+                    if (match == null || match.Id != batch.Last().rentLicenseID) throw new Exception("Individual field search failed: " + filter);
+                    input.Text = "BATCH-101";
+                    Click(form, "SearchClick");
+                    WaitForLoad(form);
+                    if (Field(form, "contract") != null || results.Rows.Count > 0) throw new Exception("Field incorrectly searched contract number: " + filter);
+                    clear.PerformClick();
+                }
+                ((System.Windows.Forms.Button)Field(form, "btnFindLicenses")).PerformClick();
+                WaitForLoad(form);
+                ((System.Windows.Forms.Control)Field(form, "companyFilter")).Text = "Company-10";
+                ((System.Windows.Forms.Control)Field(form, "civilFilter")).Text = "CIVIL-101";
+                var unified = (System.Windows.Forms.Control)Field(form, "unifiedFilter");
+                if (!unified.Visible || unified.Height < 22 || unified.Height > 1.5 * ((System.Windows.Forms.Control)Field(form, "civilFilter")).Height)
+                    throw new Exception("Advanced filter row is not compact or visible.");
+                unified.Text = "UNIQUE-100";
+                Click(form, "SearchClick");
+                WaitForLoad(form);
+                if (Field(form, "contract") != null || results.Rows.Count > 0) throw new Exception("Conflicting filters must not match.");
+                unified.Text = "UNIQUE-101";
+                Click(form, "SearchClick");
+                WaitForLoad(form);
+                if (((PaymentContract)Field(form, "contract")).Id != batch.Last().rentLicenseID) throw new Exception("Combined filters failed.");
+                Screenshot(form, output, "receipt-filters.png");
+                clear.PerformClick();
+                if (unified.Text != "" || Field(form, "contract") != null) throw new Exception("Clear filters failed.");
+                search.Text = "BATCH-";
+                Click(form, "SearchClick");
+                WaitForLoad(form);
+                if (results.Rows.Count != 100 || Field(form, "contract") != null) throw new Exception("Ambiguous search auto-selected a contract.");
+                ((System.Windows.Forms.Button)Field(form, "next")).PerformClick();
+                WaitForLoad(form);
+                if (results.Rows.Count != 1) throw new Exception("Contract search paging failed.");
+                ((System.Windows.Forms.Button)Field(form, "btnSelect")).PerformClick();
+                WaitForLoad(form);
+                if (Field(form, "contract") == null || ((System.Windows.Forms.Button)Field(form, "btnAdd")).Enabled)
+                    throw new Exception("Contract without installments should be read-only.");
+            }
+            finally
+            {
+                var licences = batch.Select(r => r.CompanyLicence).ToList();
+                db.RentLicenses.RemoveRange(batch);
+                db.CompanyLicences.RemoveRange(licences);
+                db.SaveChanges();
+            }
+        }
+        Console.WriteLine("PASS: contract search identifiers, names, location filters and 101 matching contracts.");
+    }
+
+    private static void DrivePaymentDialog(System.Windows.Forms.Button open, Action<PaymentDialog> exercise)
+    {
+        Exception failure = null;
+        bool opened = false;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 50 })
+        {
+            timer.Tick += (s, e) =>
+            {
+                var popup = System.Windows.Forms.Application.OpenForms.OfType<PaymentDialog>().FirstOrDefault();
+                if (popup == null || !popup.Visible || popup.Controls.ContainsKey("LoadingStatus")) return;
+                timer.Stop();
+                opened = true;
+                try { exercise(popup); }
+                catch (Exception ex) { failure = ex; }
+                finally { if (popup.DialogResult == System.Windows.Forms.DialogResult.None) popup.Close(); }
+            };
+            timer.Start();
+            open.PerformClick();
+        }
+        if (!opened || failure != null) throw new Exception("Payment popup interaction failed.", failure);
+    }
+
+    private static void Screenshot(System.Windows.Forms.Form form, string output, string file)
+    {
+        System.Windows.Forms.Application.DoEvents();
+        using (var image = new System.Drawing.Bitmap(form.Width, form.Height))
+        {
+            form.DrawToBitmap(image, new System.Drawing.Rectangle(0, 0, image.Width, image.Height));
+            var offset = form.PointToScreen(System.Drawing.Point.Empty) - (System.Drawing.Size)form.Location;
+            using (var client = image.Clone(new System.Drawing.Rectangle(offset, form.ClientSize), image.PixelFormat))
+                client.Save(Path.Combine(output, file));
+        }
+    }
+
     private static void PaymentSearchChecks(int receiptId)
     {
         using (var db = new BarakeitAlkheirEntities())
@@ -727,17 +989,27 @@ public sealed class LicenceRentalFormSmoke : MarshalByRefObject
                 db.SaveChanges();
                 using (var form = new frmfindLicencesPayment())
                 {
+                    ShowOffscreen(form);
                     var grid = (Telerik.WinControls.UI.RadGridView)Field(form, "GView");
+                    var voucherFilter = (System.Windows.Forms.Control)Field(form, "txtVoucherNo");
+                    ((System.Windows.Forms.Control)Field(form, "txtlicenseLinkCode")).Text = "SEARCH-TEST";
                     foreach (string filter in new[] { "", null, "NO-MATCH" })
                     {
-                        Call(form, "getData", new[] { typeof(string), typeof(string), typeof(string), typeof(string) }, filter, "", "SEARCH-TEST", "");
-                        bool found = grid.Rows.Any(r => Convert.ToInt32(r.Cells[0].Value) == receiptId);
+                        voucherFilter.Text = filter ?? "";
+                        Call(form, "SearchPage", new[] { typeof(int) }, 0);
+                        WaitForLoad(form);
+                        bool found = grid.Rows.Any(r => Convert.ToInt32(r.Tag) == receiptId);
                         if (found != string.IsNullOrEmpty(filter)) throw new Exception("Blank vouchers must be searchable only when the voucher filter is absent.");
                     }
                     detail.rentLicPay_VouNo = "RECEIPT-TEST";
                     db.SaveChanges();
-                    Call(form, "getData", new[] { typeof(string), typeof(string), typeof(string), typeof(string) }, "CEIPT", "", "SEARCH-TEST", "");
-                    if (!grid.Rows.Any(r => Convert.ToInt32(r.Cells[0].Value) == receiptId)) throw new Exception("Voucher substring search regressed.");
+                    voucherFilter.Text = "CEIPT";
+                    Call(form, "SearchPage", new[] { typeof(int) }, 0);
+                    WaitForLoad(form);
+                    var row = grid.Rows.Single(r => Convert.ToInt32(r.Tag) == receiptId);
+                    if (Convert.ToString(row.Cells["date"].Value) != AppDateFormat.Format(detail.rentLicPay_PaymentDate.Value) ||
+                        Convert.ToString(row.Cells["month"].Value) != PaymentContract.Month(detail.rd_fromDate))
+                        throw new Exception("Receipt date or billing month incorrect.");
                 }
             }
             finally
